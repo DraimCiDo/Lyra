@@ -366,21 +366,42 @@ pub fn preflight(cancel: &AtomicBool) -> io::Result<()> {
     let mut command = Command::new("docker");
     quiet(&mut command);
     command.args(["info", "--format", "{{json .}}"]);
-    let result = capture(command, Duration::from_secs(5), cancel)?;
+    // A cold daemon after an image pull may need longer than a warm one. This
+    // budget is only for a read-only probe; no workload starts before a pass.
+    verify_daemon_report(&capture(command, Duration::from_secs(15), cancel)?)
+}
+
+fn verify_daemon_report(result: &VerificationResult) -> io::Result<()> {
+    use io::ErrorKind;
     if result.cancelled {
+        return Err(io::Error::new(ErrorKind::Interrupted, "Check cancelled"));
+    }
+    if result.timed_out {
         return Err(io::Error::new(
-            io::ErrorKind::Interrupted,
-            "Check cancelled",
+            ErrorKind::TimedOut,
+            "Docker capability probe timed out; execution blocked",
         ));
     }
-    let supported = result.exit_code == Some(0)
-        && !result.timed_out
-        && !result.output_truncated
-        && serde_json::from_str::<DockerCapabilities>(&result.stdout)
-            .is_ok_and(|caps| caps.supported());
-    if !supported {
+    if result.exit_code != Some(0) {
+        return Err(io::Error::other(
+            "Docker capability probe failed; execution blocked",
+        ));
+    }
+    if result.output_truncated {
         return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
+            ErrorKind::InvalidData,
+            "Docker capability report was truncated; execution blocked",
+        ));
+    }
+    let caps: DockerCapabilities = serde_json::from_str(&result.stdout).map_err(|_| {
+        io::Error::new(
+            ErrorKind::InvalidData,
+            "Invalid Docker capability report; execution blocked",
+        )
+    })?;
+    if !caps.supported() {
+        return Err(io::Error::new(
+            ErrorKind::Unsupported,
             "Docker requires a Linux daemon with enforced memory, PID, CPU limits and default seccomp; execution blocked",
         ));
     }
@@ -765,6 +786,51 @@ mod tests {
         caps.pids_limit = true;
         caps.security_options.clear();
         assert!(!caps.supported());
+    }
+
+    #[test]
+    fn preflight_distinguishes_transient_failure_from_unconfirmed_isolation() {
+        use io::ErrorKind;
+        let mut probe = VerificationResult {
+            exit_code: Some(0), timed_out: false, cancelled: false,
+            stdout: r#"{"OSType":"linux","MemoryLimit":true,"SwapLimit":true,"PidsLimit":true,"CpuCfsQuota":true,"CpuCfsPeriod":true,"SecurityOptions":["name=seccomp,profile=builtin"]}"#.into(),
+            stderr: "private daemon detail".into(), output_truncated: false,
+            elapsed_ms: 0, cleanup_confirmed: false, source_sha256: None, source_scope: vec![],
+        };
+        assert!(verify_daemon_report(&probe).is_ok());
+        probe.cancelled = true;
+        assert_eq!(
+            verify_daemon_report(&probe).unwrap_err().kind(),
+            ErrorKind::Interrupted
+        );
+        probe.cancelled = false;
+        probe.timed_out = true;
+        assert_eq!(
+            verify_daemon_report(&probe).unwrap_err().kind(),
+            ErrorKind::TimedOut
+        );
+        probe.timed_out = false;
+        probe.exit_code = Some(1);
+        let failure = verify_daemon_report(&probe).unwrap_err();
+        assert_eq!(failure.kind(), ErrorKind::Other);
+        assert!(!failure.to_string().contains(&probe.stderr));
+        probe.exit_code = Some(0);
+        probe.output_truncated = true;
+        assert_eq!(
+            verify_daemon_report(&probe).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        probe.output_truncated = false;
+        probe.stdout = "not json".into();
+        assert_eq!(
+            verify_daemon_report(&probe).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        probe.stdout = r#"{"OSType":"linux"}"#.into();
+        assert_eq!(
+            verify_daemon_report(&probe).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
     }
 
     #[test]
