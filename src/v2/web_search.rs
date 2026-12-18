@@ -244,8 +244,35 @@ async fn fetch(question: &str) -> io::Result<Vec<Source>> {
 /// Search engines can silently drop an unknown name and return generic results.
 /// Require distinctive names/identifiers from the question in the visible evidence.
 fn matching_subject(question: &str, sources: Vec<Source>) -> Vec<Source> {
+    // Sentence casing does not make an opening auxiliary a distinctive name.
+    // Leave all-capital identifiers (for example CAN) and later tokens intact.
+    const OPENING_AUXILIARIES: &[&str] = &[
+        "Are",
+        "Can",
+        "Could",
+        "Did",
+        "Does",
+        "Had",
+        "Has",
+        "Have",
+        "May",
+        "Might",
+        "Must",
+        "Should",
+        "Was",
+        "Were",
+        "Will",
+        "Would",
+        "Будет",
+        "Может",
+        "Можно",
+    ];
     let anchors: Vec<_> = question
         .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .enumerate()
+        .filter(|(index, word)| *index != 0 || !OPENING_AUXILIARIES.contains(word))
+        .map(|(_, word)| word)
         .filter(|word| word.chars().count() >= 3)
         .filter(|word| {
             ![
@@ -584,6 +611,37 @@ mod tests {
         };
         assert!(matching_subject("Что такое сервер DraimCiDo?", vec![partial]).is_empty());
     }
+    #[test]
+    fn opening_auxiliaries_are_not_anchors_but_real_names_and_identifiers_are() {
+        let blender = Source {
+            title: "Blender system requirements".into(),
+            url: "https://example.org/blender".into(),
+            excerpt: "Blender runs on Linux.".into(),
+        };
+        let other_os = Source {
+            title: "Blender on other platforms".into(),
+            url: "https://example.org/other-os".into(),
+            excerpt: "Blender runs on Windows.".into(),
+        };
+        for question in [
+            "Does Blender run on Linux?",
+            "  ‘Can Blender run on Linux?’",
+            "Можно запустить Blender на Linux?",
+        ] {
+            let matching = matching_subject(question, vec![blender.clone(), other_os.clone()]);
+            assert_eq!(matching.len(), 1);
+            assert_eq!(matching[0].url, blender.url);
+        }
+        assert!(matching_subject("Does BlenderPro2027 run on Linux?", vec![blender]).is_empty());
+
+        let generic_bus = Source {
+            title: "Bus diagnostics".into(),
+            url: "https://example.org/bus".into(),
+            excerpt: "A bus interconnects devices.".into(),
+        };
+        assert!(matching_subject("CAN bus diagnostics?", vec![generic_bus]).is_empty());
+    }
+
     #[test]
     fn formatting_followups_reuse_sources_without_searching_the_literal_request() {
         assert!(reuses_evidence("А если своими словами?"));

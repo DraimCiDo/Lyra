@@ -97,9 +97,8 @@ enum Output {
     Chat(String),
     Web(super::web_search::Answer),
     Error(String),
-    /// The unanswered chat message alone does not fit the context: give it back to the
-    /// composer to be shortened, with the reason.
-    Rejected(String, String),
+    /// The pending chat turn does not fit. Return the whole turn to the composer.
+    Rejected(String),
 }
 
 struct ChatWriter<'a> {
@@ -338,19 +337,21 @@ impl Desktop {
                         self.status = status;
                         self.status_error = true;
                     }
-                    Output::Rejected(draft, reason) => {
+                    Output::Rejected(reason) => {
                         if let Some(activity) = &mut self.activity {
                             activity.fail(&reason);
                             activity.finish();
                         }
+                        // The last user row may combine a previous unanswered
+                        // message with the new draft. Keep both editable on retry.
                         if self
                             .messages
                             .last()
                             .is_some_and(|message| message.role == Role::User)
+                            && let Some(message) = self.messages.pop()
                         {
-                            self.messages.pop();
+                            self.chat_draft = message.content;
                         }
-                        self.chat_draft = draft;
                         self.status = reason;
                         self.status_error = true;
                     }
@@ -438,6 +439,20 @@ impl Desktop {
         )
     }
 
+    fn append_chat_draft(&mut self, draft: String) {
+        match self.messages.last_mut() {
+            // An unanswered question (cancelled or failed send) stays part of the next
+            // turn instead of silently disappearing from the conversation.
+            Some(last) if last.role == Role::User => {
+                last.content = format!("{}\n\n{draft}", last.content);
+            }
+            _ => self.messages.push(Message {
+                role: Role::User,
+                content: draft,
+            }),
+        }
+    }
+
     fn submit(&mut self) {
         let Some(model) = self.model_args() else {
             return;
@@ -453,17 +468,7 @@ impl Desktop {
                 .and_then(|index| self.web_sources.get(&index))
                 .cloned()
                 .unwrap_or_default();
-            match self.messages.last_mut() {
-                // An unanswered question (cancelled or failed send) stays part of the next
-                // turn instead of silently disappearing from the conversation.
-                Some(last) if last.role == Role::User => {
-                    last.content = format!("{}\n\n{draft}", last.content);
-                }
-                _ => self.messages.push(Message {
-                    role: Role::User,
-                    content: draft,
-                }),
-            }
+            self.append_chat_draft(draft);
             let window = &self.messages[self.messages.len().saturating_sub(64)..];
             // Strict chat templates expect a user turn first.
             let first = window
@@ -1165,7 +1170,7 @@ fn run_chat(
                 }) {
                     Ok(messages) => messages,
                     Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
-                        let _ = send.send(Output::Rejected(question.into(), error.to_string()));
+                        let _ = send.send(Output::Rejected(error.to_string()));
                         return Ok(());
                     }
                     Err(error) => return Err(error),
@@ -1562,6 +1567,38 @@ mod tests {
             vec![(Some("Code"), "  partial")]
         );
         assert_eq!(code_blocks("```rust"), vec![(None, "```rust")]);
+    }
+
+    #[test]
+    fn rejected_continuation_returns_the_whole_unanswered_turn_for_editing() {
+        let mut desktop = Desktop::new(None, Appearance::default(), None);
+        desktop.messages = vec![
+            message(Role::User, "First question"),
+            message(Role::Assistant, "First answer"),
+        ];
+        desktop.append_chat_draft("Earlier unanswered message".into());
+        desktop.append_chat_draft("Oversized continuation".into());
+        let count = |turns: &[Message]| Ok(turns.iter().map(|message| message.content.len()).sum());
+        let error = fit_history(&desktop.messages, 20, count).unwrap_err();
+        let (send, receive) = mpsc::channel();
+        desktop.events = Some(receive);
+        assert!(send.send(Output::Rejected(error.to_string())).is_ok());
+        desktop.collect();
+
+        assert_eq!(desktop.messages.len(), 2);
+        assert_eq!(desktop.messages[0].content, "First question");
+        assert_eq!(desktop.messages[1].content, "First answer");
+        assert_eq!(
+            desktop.chat_draft,
+            "Earlier unanswered message\n\nOversized continuation"
+        );
+        assert!(desktop.status_error);
+
+        // A shorter revision is not appended to the rejected row again.
+        desktop.append_chat_draft("Short revision".into());
+        let fitted = fit_history(&desktop.messages, 20, count).unwrap();
+        assert_eq!(fitted.len(), 1);
+        assert_eq!(fitted[0].content, "Short revision");
     }
 
     #[test]
