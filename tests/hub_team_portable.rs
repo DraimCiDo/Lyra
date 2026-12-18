@@ -31,6 +31,11 @@ fn managed_team_review_keeps_a_failed_peer_worktree_on_linux_and_windows() {
     fs::create_dir(&fixture_dir).unwrap();
     let worker = fixture_dir.join(format!("fake-provider{}", env::consts::EXE_SUFFIX));
     let docker = fixture_dir.join(format!("docker{}", env::consts::EXE_SUFFIX));
+    let lyra = fixture_dir.join(format!("lyra-v2{}", env::consts::EXE_SUFFIX));
+    // On Windows an inherited PATH is searched after the running executable's
+    // directory and system directories. Pair the exact CLI under test with its
+    // native stand-in in a fresh directory, rather than relying on PATH alone.
+    fs::copy(env!("CARGO_BIN_EXE_lyra-v2"), &lyra).unwrap();
     let source =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/managed-team-worker.rs");
     // Use real native binaries on both platforms, not shell scripts or live provider tools.
@@ -107,7 +112,7 @@ fn managed_team_review_keeps_a_failed_peer_worktree_on_linux_and_windows() {
     let path = env::var_os("PATH").unwrap_or_default();
     let path = env::join_paths(std::iter::once(fixture_dir.clone()).chain(env::split_paths(&path)))
         .unwrap();
-    let mut process = Command::new(env!("CARGO_BIN_EXE_lyra-v2"))
+    let mut process = Command::new(&lyra)
         .args(["hub", "--hub"])
         .arg(&hub_path)
         .args(["team", "--config"])
@@ -144,6 +149,18 @@ fn managed_team_review_keeps_a_failed_peer_worktree_on_linux_and_windows() {
     let output = process.wait_with_output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
+    // Receipts come only from the compiled stand-in. Check preflight lookup
+    // first so a regression cannot present as an unknown daemon failure.
+    assert!(
+        barriers.join("checker-info").is_file(),
+        "native checker was not used for capability preflight\n{stdout}\n{stderr}"
+    );
+    for phase in ["image", "run", "rm"] {
+        assert!(
+            barriers.join(format!("checker-{phase}")).is_file(),
+            "native checker did not reach phase {phase}\n{stdout}\n{stderr}"
+        );
+    }
     assert_eq!(output.status.code(), Some(1), "{stdout}\n{stderr}");
     assert!(
         stderr.contains("1 worker slot(s) failed"),

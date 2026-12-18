@@ -3,22 +3,30 @@
 use std::{
     env, fs,
     io::{self, Read},
-    path::Path,
+    path::{Path, PathBuf},
     process::ExitCode,
     thread,
     time::{Duration, Instant},
 };
 
+fn barriers() -> PathBuf {
+    env::var_os("LYRA_MANAGED_FIXTURE_BARRIERS")
+        .expect("fixture barrier directory is required")
+        .into()
+}
+
 fn fake_checker(args: &[String]) {
-    match args.first().map(String::as_str) {
-        Some("info") => println!(
+    let phase = args[0].as_str();
+    fs::write(barriers().join(format!("checker-{phase}")), b"called").unwrap();
+    match phase {
+        "info" => println!(
             "{}",
             r#"{"OSType":"linux","MemoryLimit":true,"SwapLimit":true,"PidsLimit":true,"CpuCfsQuota":true,"CpuCfsPeriod":true,"SecurityOptions":["name=seccomp,profile=builtin"]}"#
         ),
-        Some("image") if args.get(1).is_some_and(|arg| arg == "inspect") => {
+        "image" if args.get(1).is_some_and(|arg| arg == "inspect") => {
             println!(r#"{{"os":"linux","volumes":null}}"#);
         }
-        Some("run") => {
+        "run" => {
             assert!(args.iter().any(|arg| arg == "verify-fixture"));
             let source = args
                 .windows(2)
@@ -31,7 +39,7 @@ fn fake_checker(args: &[String]) {
             assert!(!source.join("retained.txt").exists());
             println!("fixture checked exact candidate bytes");
         }
-        Some("rm") if args.get(1).is_some_and(|arg| arg == "--force") => {}
+        "rm" if args.get(1).is_some_and(|arg| arg == "--force") => {}
         _ => panic!("unexpected Docker fixture command"),
     }
 }
@@ -51,8 +59,7 @@ fn main() -> ExitCode {
         .find(|pair| pair[0] == "--model")
         .map(|pair| pair[1].as_str())
         .expect("the adapter must pass an explicit fixture model");
-    let barriers = env::var_os("LYRA_MANAGED_FIXTURE_BARRIERS").unwrap();
-    let barriers = Path::new(&barriers);
+    let barriers = barriers();
     let mut prompt = Vec::new();
     io::stdin().read_to_end(&mut prompt).unwrap();
     assert!(!prompt.is_empty());
