@@ -183,11 +183,19 @@ pub struct Event {
     pub detail: String,
 }
 
+/// The supervisor's terminal result, independent of its bounded event log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TeamOutcome {
+    Completed,
+    Stopped,
+    Failed { workers: usize },
+}
+
 /// Owns the supervisor. Dropping it signals cancellation; the supervisor reaps its children.
 pub struct Team {
     stop: Arc<AtomicBool>,
     events: Arc<Mutex<VecDeque<Event>>>,
-    handle: Option<JoinHandle<()>>,
+    handle: Option<JoinHandle<TeamOutcome>>,
 }
 
 impl Team {
@@ -204,7 +212,7 @@ impl Team {
         let feed = events.clone();
         let handle = thread::spawn(move || {
             let _lock = lock;
-            supervise(&root, &config, &lyra, &signal, &feed);
+            supervise(&root, &config, &lyra, &signal, &feed)
         });
         Ok(Self {
             stop,
@@ -225,16 +233,20 @@ impl Team {
             .map(|events| events.iter().cloned().collect())
             .unwrap_or_default()
     }
-    pub fn join(&mut self) {
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+    pub fn join(&mut self) -> io::Result<TeamOutcome> {
+        self.handle
+            .take()
+            .ok_or_else(|| io::Error::other("Managed team was already joined"))?
+            .join()
+            .map_err(|_| io::Error::other("Managed team supervisor stopped unexpectedly"))
     }
 }
 impl Drop for Team {
     fn drop(&mut self) {
         self.stop();
-        self.join();
+        if self.handle.is_some() {
+            let _ = self.join();
+        }
     }
 }
 
@@ -290,11 +302,9 @@ fn supervise(
     lyra: &Path,
     stop: &Arc<AtomicBool>,
     feed: &Arc<Mutex<VecDeque<Event>>>,
-) {
-    let (send, receive) = mpsc::channel();
-    let mut busy: HashSet<String> = HashSet::new();
+) -> TeamOutcome {
     let mut attempted = Vec::new();
-    let mut workers: Vec<JoinHandle<()>> = Vec::new();
+    let mut workers: Vec<(String, JoinHandle<io::Result<()>>)> = Vec::new();
     let mut disabled = HashSet::new();
     event(
         feed,
@@ -303,29 +313,52 @@ fn supervise(
         "running",
         "Team enabled; waiting for ready tasks",
     );
-    while !stop.load(Ordering::Relaxed) {
-        while let Ok((name, failed)) = receive.try_recv() {
-            busy.remove(&name);
-            if failed {
-                disabled.insert(name);
-            }
+    let outcome = loop {
+        if stop.load(Ordering::Relaxed) {
+            break TeamOutcome::Stopped;
         }
         let mut index = 0;
         while index < workers.len() {
-            if workers[index].is_finished() {
-                let _ = workers.swap_remove(index).join();
-            } else {
+            if !workers[index].1.is_finished() {
                 index += 1;
+                continue;
+            }
+            let (name, worker) = workers.swap_remove(index);
+            match worker.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {
+                    disabled.insert(name);
+                }
+                Err(_) => {
+                    event(
+                        feed,
+                        &name,
+                        None,
+                        "error",
+                        "Worker thread stopped unexpectedly; inspect retained work before retrying",
+                    );
+                    disabled.insert(name);
+                }
             }
         }
-        if attempted.len() >= config.max_tasks && busy.is_empty() {
-            break;
+        if workers.is_empty()
+            && (attempted.len() >= config.max_tasks || disabled.len() == config.members.len())
+        {
+            break if disabled.is_empty() {
+                TeamOutcome::Completed
+            } else {
+                TeamOutcome::Failed {
+                    workers: disabled.len(),
+                }
+            };
         }
         for member in &config.members {
             if stop.load(Ordering::Relaxed) || attempted.len() >= config.max_tasks {
                 break;
             }
-            if busy.contains(&member.name) || disabled.contains(&member.name) {
+            if workers.iter().any(|(name, _)| name == &member.name)
+                || disabled.contains(&member.name)
+            {
                 continue;
             }
             let claim = Hub::open_agent(root, &member.name, kind(member)).and_then(|mut hub| {
@@ -353,7 +386,6 @@ fn supervise(
                 }
             };
             attempted.push(task.id);
-            busy.insert(member.name.clone());
             event(
                 feed,
                 &member.name,
@@ -361,47 +393,65 @@ fn supervise(
                 "working",
                 format!("{} · {}", member.model, task.title),
             );
-            let (root, config, member, lyra, stop, feed, send) = (
+            let (root, config, member, lyra, stop, feed) = (
                 root.to_owned(),
                 config.clone(),
                 member.clone(),
                 lyra.to_owned(),
                 stop.clone(),
                 feed.clone(),
-                send.clone(),
             );
-            workers.push(thread::spawn(move || {
+            let name = member.name.clone();
+            let worker = thread::spawn(move || {
                 let result = execute(&root, &config, &member, &lyra, &task, &stop);
-                let failed = result.is_err();
-                match result {
-                    Ok(()) => event(&feed, &member.name, Some(task.id), "review", "Changes ready for owner review"),
+                match &result {
+                    Ok(()) => event(
+                        &feed,
+                        &member.name,
+                        Some(task.id),
+                        "review",
+                        "Changes ready for owner review",
+                    ),
                     Err(error) => {
                         // Preserve the claimed worktree on failures. Releasing dirty work would
                         // silently assign it to a different process on a later run.
-                        event(&feed, &member.name, Some(task.id), "error", error.to_string());
+                        event(
+                            &feed,
+                            &member.name,
+                            Some(task.id),
+                            "error",
+                            error.to_string(),
+                        );
                         if let Ok(hub) = Hub::open_agent(&root, &member.name, kind(&member)) {
                             let _ = hub.send(Some(OWNER), Some(task.id), &format!("Managed worker stopped: {error}. Worktree preserved; inspect before retrying."));
                         }
                     }
                 }
-                let _ = send.send((member.name, failed));
-            }));
-        }
-        if disabled.len() == config.members.len() && busy.is_empty() {
-            break;
+                result
+            });
+            workers.push((name, worker));
         }
         thread::sleep(Duration::from_millis(100));
-    }
-    for worker in workers {
+    };
+    for (_, worker) in workers {
         let _ = worker.join();
     }
-    event(
-        feed,
-        "team",
-        None,
-        "stopped",
-        "Workers stopped; worktrees and review decisions preserved",
-    );
+    let (state, detail) = match outcome {
+        TeamOutcome::Completed => (
+            "completed",
+            "Task attempt limit reached; review decisions preserved",
+        ),
+        TeamOutcome::Stopped => (
+            "stopped",
+            "Workers stopped by request; worktrees and review decisions preserved",
+        ),
+        TeamOutcome::Failed { .. } => (
+            "failed",
+            "Managed workers failed; worktrees and review decisions preserved",
+        ),
+    };
+    event(feed, "team", None, state, detail);
+    outcome
 }
 
 fn mcp_args(root: &Path, member: &Member) -> Vec<String> {
@@ -719,13 +769,13 @@ fn execute(
             &["commit", "-m", &format!("Implement hub task {}", task.id)],
         )?;
     }
+    // Match the owner review diff: base advances are not a worker contribution.
     if git::ok(
         worktree,
         &[
             "diff",
             "--name-only",
-            &format!("refs/heads/{}", hub.base),
-            "HEAD",
+            &format!("refs/heads/{}...HEAD", hub.base),
         ],
     )?
     .is_empty()
@@ -1148,7 +1198,7 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(30));
             thread::sleep(Duration::from_millis(25));
         }
-        team.join();
+        assert_eq!(team.join().unwrap(), TeamOutcome::Completed);
         for id in &ids[..2] {
             let task = hub.task(*id).unwrap();
             assert_eq!(task.status, Status::Review, "{:?}", team.events());
@@ -1183,7 +1233,10 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(30));
             thread::sleep(Duration::from_millis(25));
         }
-        failed_team.join();
+        assert_eq!(
+            failed_team.join().unwrap(),
+            TeamOutcome::Failed { workers: 1 }
+        );
         let retained = hub.task(failed_id).unwrap();
         assert_eq!(retained.status, Status::Claimed);
         assert_eq!(
@@ -1200,7 +1253,7 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(30));
             thread::sleep(Duration::from_millis(25));
         }
-        retried.join();
+        assert_eq!(retried.join().unwrap(), TeamOutcome::Completed);
         assert_eq!(
             hub.task(failed_id).unwrap().status,
             Status::Review,
@@ -1219,7 +1272,10 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(30));
             thread::sleep(Duration::from_millis(25));
         }
-        colliding.join();
+        assert_eq!(
+            colliding.join().unwrap(),
+            TeamOutcome::Failed { workers: 1 }
+        );
         assert!(
             colliding
                 .events()
@@ -1230,5 +1286,88 @@ mod tests {
             git::head(manual_task.worktree.as_ref().unwrap()).unwrap(),
             manual_head
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_noop_cannot_claim_changes_landed_by_another_worker() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.name", "Test"],
+            &["config", "user.email", "t@example.invalid"],
+            &["config", "commit.gpgsign", "false"],
+            &["config", "core.hooksPath", "/dev/null"],
+        ] {
+            git::ok(&repo, args).unwrap();
+        }
+        fs::write(repo.join("base.txt"), "base\n").unwrap();
+        git::ok(&repo, &["add", "base.txt"]).unwrap();
+        git::ok(&repo, &["commit", "-qm", "base"]).unwrap();
+        let initial = git::head(&repo).unwrap();
+        let folder = root.path().join("hub");
+        Hub::init(&folder, &repo, "main", None).unwrap();
+        let hub = Hub::open(&folder, OWNER, None).unwrap();
+        let first = hub
+            .create_task("Make a change", "Add advanced.txt", &[])
+            .unwrap();
+        let noop = hub
+            .create_task("A worker with no edits", "Return without editing", &[])
+            .unwrap();
+
+        let mut config = config();
+        config.members.truncate(2);
+        config.max_tasks = 2;
+        config.timeout_secs = 20;
+        config.members[0].executable = script(
+            root.path(),
+            "worker-advance",
+            r#"cat >/dev/null; printf 'landed\n' > advanced.txt; printf '{"type":"turn.completed"}\n'"#,
+        );
+        config.members[1].executable = script(
+            root.path(),
+            "worker-noop",
+            r#"cat >/dev/null
+while ! git cat-file -e refs/heads/main:advanced.txt 2>/dev/null; do sleep 0.05; done
+printf '{"type":"turn.completed"}\n'"#,
+        );
+        let mut team = Team::start(folder, config, PathBuf::from("unused-lyra")).unwrap();
+        let start = Instant::now();
+        while hub.task(first).unwrap().status != Status::Review
+            || hub.task(noop).unwrap().status != Status::Claimed
+        {
+            assert!(
+                team.running() && start.elapsed() < Duration::from_secs(10),
+                "{:?}",
+                team.events()
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+        let first_diff = hub.diff(first, 1024).unwrap();
+        hub.land(first, first_diff["commit"].as_str().unwrap())
+            .unwrap();
+        assert_ne!(git::head(&repo).unwrap(), initial);
+
+        while team.running() {
+            assert!(
+                start.elapsed() < Duration::from_secs(25),
+                "{:?}",
+                team.events()
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(team.join().unwrap(), TeamOutcome::Failed { workers: 1 });
+        assert_eq!(hub.task(first).unwrap().status, Status::Done);
+        let retained = hub.task(noop).unwrap();
+        assert_eq!(retained.status, Status::Claimed, "{:?}", team.events());
+        assert_eq!(
+            git::head(retained.worktree.as_deref().unwrap()).unwrap(),
+            initial
+        );
+        assert!(team.events().iter().any(|event| {
+            event.task == Some(noop) && event.detail.contains("Worker produced no changes")
+        }));
     }
 }

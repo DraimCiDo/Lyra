@@ -16,12 +16,13 @@ pub(super) struct Output {
     pub success: bool,
     pub stdout: String,
     pub stderr: String,
+    pub stdout_is_utf8: bool,
     /// Stdout was cut at the output limit.
     pub truncated: bool,
 }
 
 /// Read one pipe up to the output limit, then keep draining so the child never blocks.
-fn drain(stream: Option<impl Read + Send + 'static>) -> mpsc::Receiver<(String, bool)> {
+fn drain(stream: Option<impl Read + Send + 'static>) -> mpsc::Receiver<(String, bool, bool)> {
     let (send, receive) = mpsc::channel();
     thread::spawn(move || {
         let mut text = Vec::new();
@@ -32,10 +33,12 @@ fn drain(stream: Option<impl Read + Send + 'static>) -> mpsc::Receiver<(String, 
             // Anything left after the limit means the output was cut.
             let mut probe = [0u8; 1];
             let cut = rest.read(&mut probe).unwrap_or(0) > 0;
-            let _ = send.send((String::from_utf8_lossy(&text).into_owned(), cut));
+            let text = String::from_utf8_lossy(&text);
+            let utf8 = matches!(text, std::borrow::Cow::Borrowed(_));
+            let _ = send.send((text.into_owned(), cut, utf8));
             let _ = io::copy(&mut rest, &mut io::sink());
         } else {
-            let _ = send.send((String::new(), false));
+            let _ = send.send((String::new(), false, true));
         }
     });
     receive
@@ -72,7 +75,28 @@ pub(super) fn run(dir: &Path, args: &[&str]) -> io::Result<Output> {
 
 /// One deadline covers the process and the draining of its output pipes.
 fn run_with_timeout(dir: &Path, args: &[&str], timeout: Duration) -> io::Result<Output> {
+    run_command(dir, args, timeout, None)
+}
+
+/// Use a private index instead of briefly hiding the user's staged changes.
+pub(super) fn indexed(dir: &Path, index: &Path, args: &[&str]) -> io::Result<String> {
+    let output = ensure_success(run_command(dir, args, TIMEOUT, Some(index))?, args)?;
+    if output.truncated || !output.stdout_is_utf8 {
+        return Err(io::Error::other("Incomplete or non-UTF-8 Git index output"));
+    }
+    Ok(output.stdout)
+}
+
+fn run_command(
+    dir: &Path,
+    args: &[&str],
+    timeout: Duration,
+    index: Option<&Path>,
+) -> io::Result<Output> {
     let mut command = Command::new("git");
+    if let Some(index) = index {
+        command.env("GIT_INDEX_FILE", index);
+    }
     crate::executor::quiet(&mut command)
         .arg("-c")
         .arg("core.quotepath=false")
@@ -109,16 +133,17 @@ fn run_with_timeout(dir: &Path, args: &[&str], timeout: Duration) -> io::Result<
         thread::sleep(Duration::from_millis(20));
     };
     // A descendant may keep a pipe open after git exits; do not wait for it past the deadline.
-    let collect = |receiver: &mpsc::Receiver<(String, bool)>| {
+    let collect = |receiver: &mpsc::Receiver<(String, bool, bool)>| {
         receiver
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .map_err(|_| ())
     };
     match (collect(&stdout), collect(&stderr)) {
-        (Ok((stdout, truncated)), Ok((stderr, _))) => Ok(Output {
+        (Ok((stdout, truncated, stdout_is_utf8)), Ok((stderr, _, _))) => Ok(Output {
             success: status.success(),
             stdout,
             stderr,
+            stdout_is_utf8,
             truncated,
         }),
         _ => {
@@ -147,7 +172,10 @@ pub(super) fn ok_prefix(dir: &Path, args: &[&str]) -> io::Result<String> {
 }
 
 fn checked(dir: &Path, args: &[&str]) -> io::Result<Output> {
-    let output = run(dir, args)?;
+    ensure_success(run(dir, args)?, args)
+}
+
+fn ensure_success(output: Output, args: &[&str]) -> io::Result<Output> {
     if output.success {
         Ok(output)
     } else {

@@ -201,8 +201,14 @@ pub fn run(args: HubArgs, output: &mut impl Write) -> io::Result<()> {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
-            team.join();
-            print(output, &team.events())
+            let outcome = team.join();
+            print(output, &team.events())?;
+            match outcome? {
+                super::team::TeamOutcome::Completed | super::team::TeamOutcome::Stopped => Ok(()),
+                super::team::TeamOutcome::Failed { workers } => Err(io::Error::other(format!(
+                    "Managed team failed: {workers} worker slot(s) failed. See activity for details; retained edits are preserved."
+                ))),
+            }
         }
         HubCommand::Work {
             agent,

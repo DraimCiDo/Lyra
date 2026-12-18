@@ -168,46 +168,116 @@ impl CommitPending {
     }
 }
 
-/// Commit exactly the applied proposal paths. Other entries in the index stay staged
-/// and are not part of the commit.
+/// Commit exactly the applied proposal contents. Other index entries stay staged.
 fn commit_proposal(worktree: &std::path::Path, task: &Task, report: &TaskReport) -> io::Result<()> {
-    // Pathspecs are matched literally: `[` and `]` are valid in a project path and would
-    // otherwise be a glob that also picks up unrelated files.
-    let specs: Vec<String> = report
+    let paths = report
         .proposals
         .iter()
-        .map(|edit| format!(":(literal){}", edit.path))
-        .collect();
-    let paths: Vec<&str> = specs.iter().map(String::as_str).collect();
-    let mut add = vec!["add", "--"];
-    add.extend(&paths);
-    git::ok(worktree, &add)?;
-    let message = format!("Task {}: {}", task.id, task.title);
-    // A retry after a failed hand-off finds the commit already made. Nothing staged only
-    // means the index equals HEAD, so also require HEAD to hold the saved proposal.
-    let mut staged = vec!["diff", "--cached", "--quiet", "--"];
-    staged.extend(&paths);
-    if git::run(worktree, &staged)?.success {
-        for edit in &report.proposals {
-            let committed = git::run(worktree, &["show", &format!("HEAD:{}", edit.path)])?;
-            // Git may store the file with different line endings than the worktree copy.
-            if !committed.success
-                || !crate::workspace::same_text_ignoring_line_endings(
-                    &committed.stdout,
-                    &edit.replacement,
-                )
-            {
-                return Err(io::Error::other(format!(
-                    "HEAD does not contain the saved proposal for {}",
-                    edit.path
-                )));
-            }
-        }
-        return Ok(());
+        .map(|edit| edit.path.clone())
+        .collect::<Vec<_>>();
+    if paths.is_empty() {
+        return Err(io::Error::other("No applied proposal to commit"));
     }
-    let mut commit = vec!["commit", "-m", &message, "--"];
-    commit.extend(&paths);
-    git::ok(worktree, &commit).map(drop)
+    let branch = task
+        .branch
+        .as_ref()
+        .ok_or_else(|| io::Error::other("The task has no branch"))?;
+    let branch = format!("refs/heads/{branch}");
+    if git::ok(worktree, &["symbolic-ref", "HEAD"])? != branch {
+        return Err(io::Error::other(
+            "The task worktree is on a different branch",
+        ));
+    }
+    // A regular commit can otherwise finish an existing merge as a side effect.
+    if git::run(
+        worktree,
+        &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"],
+    )?
+    .success
+    {
+        return Err(io::Error::other(
+            "Finish or abort the in-progress merge before committing the proposal",
+        ));
+    }
+    let workspace = crate::workspace::Workspace::open(worktree, &paths)?;
+    let matches = |actual: &str, edit: &crate::workspace::Edit| {
+        if crate::workspace::same_text_ignoring_line_endings(actual, &edit.replacement) {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "{} no longer matches the saved proposal; inspect the retained worktree",
+                edit.path
+            )))
+        }
+    };
+    for edit in &report.proposals {
+        matches(&workspace.read_tool(&edit.path)?, edit)?;
+    }
+    let specs: Vec<String> = paths
+        .iter()
+        .map(|path| format!(":(literal){path}"))
+        .collect();
+    let specs: Vec<&str> = specs.iter().map(String::as_str).collect();
+
+    // A path-limited commit reads the worktree again, not the staged blobs.
+    // Stage in a private index, validate those exact blobs, then commit that index.
+    let index = crate::workspace::private_tempdir("lyra-proposal-index-")?;
+    let index_path = index.path().join("index");
+    let run = |args: &[&str]| git::indexed(worktree, &index_path, args);
+    let parent = git::head(worktree)?;
+    run(&["read-tree", &parent])?;
+    let tracked = specs
+        .iter()
+        .map(|spec| run(&["ls-files", "--stage", "--", spec]))
+        .collect::<io::Result<Vec<_>>>()?;
+    let mut add = vec!["add", "--"];
+    add.extend(&specs);
+    run(&add)?;
+    for ((spec, original), edit) in specs.iter().zip(tracked).zip(&report.proposals) {
+        let old_mode = original.split_ascii_whitespace().next().unwrap_or("100644");
+        let entry = run(&["ls-files", "--stage", "--", spec])?;
+        if !matches!(old_mode, "100644" | "100755")
+            || entry.split_ascii_whitespace().next() != Some(old_mode)
+        {
+            return Err(io::Error::other(format!(
+                "{} changed file type or executable mode; inspect the retained worktree",
+                edit.path
+            )));
+        }
+        matches(
+            &run(&["cat-file", "blob", &format!(":{}", edit.path)])?,
+            edit,
+        )?;
+    }
+    let tree = run(&["write-tree"])?;
+    let tree = tree.trim_end();
+    let previous_tree = git::ok(worktree, &["rev-parse", &format!("{parent}^{{tree}}")])?;
+    if git::head(worktree)? != parent || git::ok(worktree, &["symbolic-ref", "HEAD"])? != branch {
+        return Err(io::Error::other(
+            "The task branch changed while preparing the commit",
+        ));
+    }
+    let commit = if tree == previous_tree {
+        // A retry after a failed hand-off finds the same validated blobs already in HEAD.
+        parent
+    } else {
+        run(&["commit", "-m", &format!("Task {}: {}", task.id, task.title)])?;
+        let commit = git::head(worktree)?;
+        if git::ok(worktree, &["rev-parse", &format!("{commit}^{{tree}}")])? != tree
+            || git::ok(worktree, &["rev-parse", &format!("{commit}^")])? != parent
+        {
+            return Err(io::Error::other(
+                "The commit differs from the prepared proposal; inspect the retained worktree",
+            ));
+        }
+        commit
+    };
+
+    // Update just the committed paths in the regular index. Leave working files and
+    // unrelated staged entries untouched, including edits made while Git was committing.
+    let mut reset = vec!["reset", "--quiet", &commit, "--"];
+    reset.extend(&specs);
+    git::ok(worktree, &reset).map(drop)
 }
 
 /// Move a committed task to review and record the check for the new commit.

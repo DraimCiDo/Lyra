@@ -186,7 +186,9 @@ contain `lyra-v2` next to `lyra-v2-desktop`. CLI users can run the same configur
 lyra-v2 hub --hub C:\work\app-hub team --config C:\work\app-hub\team.json
 ```
 
-Press Ctrl+C to stop. The command prints bounded activity snapshots as JSON. A
+Press Ctrl+C to stop. The command prints bounded activity snapshots as JSON.
+On natural termination, the command exits nonzero if any worker slot failed;
+an explicit Ctrl+C stop is not a failure. A
 `team.lock` directory prevents two managed teams owning the same hub. After a crash,
 confirm all old workers have stopped before manually removing that directory; Lyra
 does not guess whether a previous process is dead or discard its changes.

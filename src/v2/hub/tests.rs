@@ -803,6 +803,81 @@ fn a_failed_commit_keeps_the_applied_task_claimed_and_retryable() {
 }
 
 #[test]
+fn manual_commit_retry_refuses_drift_and_commits_the_saved_proposal_only() {
+    use crate::v2::{TaskReport, TaskRequest, TaskState, TaskStore};
+
+    let fixture = fixture(None);
+    let id = owner(&fixture)
+        .create_task("Fix add", "Use addition", &[])
+        .unwrap();
+    let mut lyra = Hub::open_agent(&fixture.hub, "lyra-test", AgentKind::Lyra).unwrap();
+    let worktree = lyra.claim(Some(id)).unwrap().worktree.unwrap();
+    let mut report = TaskReport::new(TaskRequest {
+        repo: worktree.clone(),
+        task: "Use addition".into(),
+        files: Vec::new(),
+        check: None,
+        max_calls: 8,
+        reviewer: false,
+    })
+    .unwrap();
+    let folder = fixture.hub.join("manual-commit-test-state");
+    let store = TaskStore::create(&folder, &report).unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut actions = [
+        json!({"tool":"replace","path":"maths.py","old":"a - b","new":"a + b"}),
+        json!({"tool":"finish","summary":"Use addition"}),
+    ]
+    .into_iter();
+    report
+        .run(
+            &cancel,
+            &mut |_| Ok(actions.next().unwrap().to_string()),
+            &mut |report| store.save(report),
+        )
+        .unwrap();
+    let applied = store.apply().unwrap();
+    assert_eq!(applied.state, TaskState::Applied);
+    drop(store);
+
+    let path = worktree.join("maths.py");
+    let replacement = &applied.proposals[0].replacement;
+    let original_head = git::head(&worktree).unwrap();
+    fs::write(worktree.join("README.md"), "an unrelated staged edit\n").unwrap();
+    git::ok(&worktree, &["add", "README.md"]).unwrap();
+    fs::write(&path, "a later local edit\n").unwrap();
+    let error = worker::commit_applied(&lyra, id, &folder, &cancel).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("no longer matches the saved proposal")
+    );
+    assert_eq!(lyra.task(id).unwrap().status, Status::Claimed);
+    assert_eq!(git::head(&worktree).unwrap(), original_head);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "a later local edit\n");
+    assert_eq!(
+        git::ok(&worktree, &["diff", "--cached", "--name-only"]).unwrap(),
+        "README.md"
+    );
+
+    git::ok(&worktree, &["config", "core.autocrlf", "true"]).unwrap();
+    let crlf = replacement.replace('\n', "\r\n");
+    fs::write(&path, &crlf).unwrap();
+    assert_eq!(
+        worker::commit_applied(&lyra, id, &folder, &cancel).unwrap()["status"],
+        "review"
+    );
+    let committed = git::run(&worktree, &["show", "HEAD:maths.py"]).unwrap();
+    assert!(committed.success);
+    assert_eq!(committed.stdout, *replacement);
+    assert_eq!(fs::read_to_string(&path).unwrap(), crlf);
+    assert_eq!(
+        git::ok(&worktree, &["diff", "--cached", "--name-only"]).unwrap(),
+        "README.md"
+    );
+}
+
+#[test]
 fn a_worker_commit_contains_only_the_applied_proposal() {
     let fixture = fixture(None);
     let owner = owner(&fixture);
