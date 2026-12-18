@@ -2,6 +2,7 @@ pub(super) mod appearance;
 mod transcript;
 
 use super::migration::ImportBundle;
+use super::workflow::Workflow;
 use super::{TaskReport, TaskRequest, TaskState, TaskStore, Verification, cli::LocalModel};
 use crate::{
     desktop::{diff, icons::Icon},
@@ -175,6 +176,7 @@ struct Desktop {
     settings_open: bool,
     hub: super::hub::desktop::HubView,
     reviewer: bool,
+    work_workflow: Option<Workflow>,
     /// Requested context window; `None` picks the model's trained window up to 8192.
     context: Option<u32>,
     gpu_layers: u32,
@@ -271,6 +273,7 @@ impl Desktop {
             settings_open: false,
             hub: Default::default(),
             reviewer: false,
+            work_workflow: None,
             context: None,
             gpu_layers: 0,
             smoke,
@@ -453,6 +456,14 @@ impl Desktop {
         }
     }
 
+    /// Consumed by a new local run or resume; never read from a checkpoint.
+    fn take_work_guidance(&mut self) -> io::Result<Option<String>> {
+        self.work_workflow
+            .take()
+            .map(Workflow::guidance)
+            .transpose()
+    }
+
     fn submit(&mut self) {
         let Some(model) = self.model_args() else {
             return;
@@ -488,7 +499,16 @@ impl Desktop {
                     send,
                 )
             });
-        } else if let Some(repo) = self.repo.clone() {
+        } else if self.screen == Screen::Work
+            && let Some(repo) = self.repo.clone()
+        {
+            let guidance = match self.take_work_guidance() {
+                Ok(guidance) => guidance,
+                Err(error) => {
+                    self.show_error(error);
+                    return;
+                }
+            };
             let task = self.task_draft.clone();
             let check = self.checker.clone();
             let reviewer = self.reviewer;
@@ -496,18 +516,18 @@ impl Desktop {
             self.diff_rows.clear();
             self.state_folder = None;
             self.start(move |cancel, send| {
-                let check = check.as_deref().map(executor::load_config).transpose()?;
-                let mut report = TaskReport::new(TaskRequest {
-                    repo,
-                    task,
-                    files: Vec::new(),
-                    check,
-                    max_calls: 32,
-                    reviewer,
-                })?;
+                let mut report = new_work_report(repo, task, check.as_deref(), reviewer)?;
                 let folder = new_task_folder()?;
                 let store = TaskStore::create(&folder, &report)?;
-                run_task(&model, cancel, send, folder, store, &mut report)
+                run_task(
+                    &model,
+                    cancel,
+                    send,
+                    folder,
+                    store,
+                    &mut report,
+                    guidance.as_deref(),
+                )
             });
         }
     }
@@ -521,17 +541,35 @@ impl Desktop {
                 self.report = Some(Box::new(report));
                 self.diff_rows.clear();
                 self.state_folder = Some(folder);
+                self.work_workflow = None;
             }
             Err(error) => self.show_error(error),
         }
     }
 
     fn resume(&mut self) {
-        if let (Some(model), Some(folder)) = (self.model_args(), self.state_folder.clone()) {
+        if self.screen == Screen::Work
+            && let (Some(model), Some(folder)) = (self.model_args(), self.state_folder.clone())
+        {
+            let guidance = match self.take_work_guidance() {
+                Ok(guidance) => guidance,
+                Err(error) => {
+                    self.show_error(error);
+                    return;
+                }
+            };
             self.start(move |cancel, send| {
                 let store = TaskStore::open(&folder)?;
                 let mut report = store.load()?;
-                run_task(&model, cancel, send, folder, store, &mut report)
+                run_task(
+                    &model,
+                    cancel,
+                    send,
+                    folder,
+                    store,
+                    &mut report,
+                    guidance.as_deref(),
+                )
             });
         }
     }
@@ -831,7 +869,33 @@ impl Desktop {
                     });
                 }
             });
+            if self.screen == Screen::Work {
+                self.work_workflow_controls(ui);
+            }
         });
+    }
+
+    fn work_workflow_controls(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Workflow for next local run");
+            ui.selectable_value(&mut self.work_workflow, None, "None");
+            for (preset, label) in [
+                (Workflow::FocusedChange, "Focused change"),
+                (Workflow::CheckedChange, "Checked change"),
+            ] {
+                let button = ui.selectable_value(&mut self.work_workflow, Some(preset), label);
+                if let Some(description) = preset.description() {
+                    button.on_hover_text(description);
+                }
+            }
+        });
+        if let Some(description) = self.work_workflow.and_then(Workflow::description) {
+            appearance::muted(ui, description);
+        }
+        appearance::muted(
+            ui,
+            "Optional guidance only. It changes no checks or permissions. Re-select before resuming.",
+        );
     }
 
     #[cfg(feature = "cuda")]
@@ -1235,6 +1299,22 @@ fn fit_history(
     }
 }
 
+fn new_work_report(
+    repo: PathBuf,
+    task: String,
+    checker: Option<&Path>,
+    reviewer: bool,
+) -> io::Result<TaskReport> {
+    TaskReport::new(TaskRequest {
+        repo,
+        task,
+        files: Vec::new(),
+        check: checker.map(executor::load_config).transpose()?,
+        max_calls: 32,
+        reviewer,
+    })
+}
+
 fn run_task(
     model: &inference::GenerateArgs,
     cancel: &AtomicBool,
@@ -1242,10 +1322,11 @@ fn run_task(
     folder: PathBuf,
     store: TaskStore,
     report: &mut TaskReport,
+    guidance: Option<&str>,
 ) -> io::Result<()> {
     let _ = send.send(Output::Progress("Loading local model…".into()));
     let result = inference::with_cancellable_session(model, cancel, |session| {
-        report.run_local(session, &mut |report| {
+        report.run_local_with_guidance(session, guidance, &mut |report| {
             store.save(report)?;
             if let Some(event) = report.events.last() {
                 let _ = send.send(Output::Progress(format!(
@@ -1541,6 +1622,210 @@ mod tests {
             role,
             content: content.into(),
         }
+    }
+
+    fn render_controls(
+        desktop: &mut Desktop,
+        context: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> Vec<(String, egui::Pos2)> {
+        fn collect(shape: egui::Shape, output: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::Shape::Text(text) => output.push((
+                    text.galley.text().to_owned(),
+                    text.visual_bounding_rect().center(),
+                )),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect(shape, output);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut output = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| desktop.controls(ui),
+        );
+        output.textures_delta.clear(); // No renderer is running in this fixture.
+        let mut text = Vec::new();
+        for clipped in output.shapes {
+            collect(clipped.shape, &mut text);
+        }
+        text
+    }
+
+    fn click_control(desktop: &mut Desktop, context: &egui::Context, label: &str) {
+        let pos = render_controls(desktop, context, Vec::new())
+            .into_iter()
+            .find_map(|(text, pos)| (text == label).then_some(pos))
+            .unwrap_or_else(|| panic!("Missing control: {label}"));
+        render_controls(desktop, context, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            render_controls(
+                desktop,
+                context,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+    }
+
+    #[test]
+    fn work_view_selects_guidance_once_without_carrying_it_into_chat_or_saved_tasks() {
+        let mut desktop = Desktop::new(None, Appearance::default(), None);
+        let context = egui::Context::default();
+        assert_eq!(desktop.take_work_guidance().unwrap(), None);
+        click_control(&mut desktop, &context, "Focused change");
+        assert!(
+            render_controls(&mut desktop, &context, Vec::new())
+                .iter()
+                .any(|(label, _)| Some(label.as_str()) == Workflow::FocusedChange.description())
+        );
+        assert!(
+            desktop
+                .take_work_guidance()
+                .unwrap()
+                .unwrap()
+                .contains("Skill: focused-change")
+        );
+        assert_eq!(desktop.take_work_guidance().unwrap(), None);
+        click_control(&mut desktop, &context, "Checked change");
+        assert_eq!(desktop.work_workflow, Some(Workflow::CheckedChange));
+        desktop.screen = Screen::Chat;
+        assert!(
+            render_controls(&mut desktop, &context, Vec::new())
+                .iter()
+                .all(|(label, _)| !label.contains("Workflow for next local run"))
+        );
+        desktop.screen = Screen::Work;
+
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let report = new_work_report(repo, "Existing task".into(), None, false).unwrap();
+        let folder = root.path().join("task-state");
+        drop(TaskStore::create(&folder, &report).unwrap());
+        desktop.open_state(folder);
+        assert_eq!(
+            desktop.report.as_ref().unwrap().request.task,
+            "Existing task"
+        );
+        assert_eq!(desktop.take_work_guidance().unwrap(), None);
+        click_control(&mut desktop, &context, "Checked change");
+        assert!(
+            desktop
+                .take_work_guidance()
+                .unwrap()
+                .unwrap()
+                .contains("Skill: checked-change")
+        );
+        assert_eq!(desktop.take_work_guidance().unwrap(), None);
+    }
+
+    #[test]
+    fn selected_work_guide_keeps_the_owner_checker_and_explicit_apply() {
+        use crate::executor::{ExecutionRequest, VerificationResult};
+        use serde_json::{Value, json};
+
+        let mut desktop = Desktop::new(None, Appearance::default(), None);
+        click_control(&mut desktop, &egui::Context::default(), "Checked change");
+        let guidance = desktop.take_work_guidance().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let source = repo.join("maths.py");
+        let original = "def add(a, b):\n    return a - b\n";
+        let expected = "def add(a, b):\n    return a + b\n";
+        std::fs::write(&source, original).unwrap();
+        let checker_path = root.path().join("check.json");
+        let checker = ExecutionRequest {
+            image: format!("example@sha256:{}", "0".repeat(64)),
+            program: "python".into(),
+            args: vec!["-c".into(), "assert True".into()],
+            timeout_secs: 15,
+            memory_mib: 256,
+        };
+        std::fs::write(&checker_path, serde_json::to_vec(&checker).unwrap()).unwrap();
+        let task = "Repair addition without changing the configured check";
+        let mut report = new_work_report(repo, task.into(), Some(&checker_path), false).unwrap();
+        let folder = root.path().join("task-state");
+        let store = TaskStore::create(&folder, &report).unwrap();
+        let mut actions = [
+            json!({"tool":"replace","path":"maths.py","old":"a - b","new":"a * b"}),
+            json!({"tool":"finish","summary":"Proposed replacement"}),
+            json!({"tool":"replace","path":"maths.py","old":"a * b","new":"a + b"}),
+            json!({"tool":"finish","summary":"Fixed addition"}),
+        ]
+        .into_iter();
+        let mut checks = 0;
+        report
+            .run_with_checker(
+                &AtomicBool::new(false),
+                &mut |prompt| {
+                    let mut prompt: Value = serde_json::from_str(prompt)?;
+                    assert!(super::super::workflow::add_guidance(
+                        &mut prompt,
+                        guidance.as_deref()
+                    ));
+                    assert!(
+                        prompt["workflow_guidance"]
+                            .as_str()
+                            .unwrap()
+                            .contains("Skill: checked-change")
+                    );
+                    assert_eq!(prompt["task"], task);
+                    Ok(actions.next().unwrap().to_string())
+                },
+                &mut |request, edits, _| {
+                    checks += 1;
+                    assert_eq!(request.check.as_ref().unwrap().image, checker.image);
+                    assert_eq!(request.check.as_ref().unwrap().args, checker.args);
+                    assert_eq!(std::fs::read_to_string(&source)?, original);
+                    Ok(VerificationResult {
+                        exit_code: Some(if edits[0].replacement == expected {
+                            0
+                        } else {
+                            1
+                        }),
+                        timed_out: false,
+                        cancelled: false,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        output_truncated: false,
+                        elapsed_ms: 1,
+                        cleanup_confirmed: true,
+                        source_sha256: Some(executor::candidate_source_hash(&request.repo, edits)?),
+                        source_scope: vec!["maths.py".into()],
+                    })
+                },
+                &mut |report| store.save(report),
+            )
+            .unwrap();
+
+        assert_eq!(checks, 2, "the failed check must require a repair");
+        let saved = store.load().unwrap();
+        assert_eq!(saved.state, TaskState::ReadyToApply);
+        assert_eq!(saved.request.task, task);
+        assert!(
+            !serde_json::to_string(&saved)
+                .unwrap()
+                .contains("workflow_guidance")
+        );
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), original);
+        assert_eq!(store.apply().unwrap().state, TaskState::Applied);
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), expected);
     }
 
     #[test]

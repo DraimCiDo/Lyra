@@ -14,13 +14,28 @@ pub enum Workflow {
 }
 
 impl Workflow {
-    pub(super) fn guidance(self) -> io::Result<String> {
-        let id = match self {
+    fn id(self) -> &'static str {
+        match self {
             Self::FocusedChange => "focused-change",
             Self::CheckedChange => "checked-change",
-        };
+        }
+    }
+
+    pub(super) fn guidance(self) -> io::Result<String> {
         let pack: SkillPack = serde_json::from_str(CATALOG).map_err(io::Error::other)?;
-        agent_runtime::skill_instructions(Some(&pack), &[id.to_owned()])
+        agent_runtime::skill_instructions(Some(&pack), &[self.id().to_owned()])
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(super) fn description(self) -> Option<&'static str> {
+        use std::sync::OnceLock;
+        static PACK: OnceLock<Option<SkillPack>> = OnceLock::new();
+        PACK.get_or_init(|| serde_json::from_str(CATALOG).ok())
+            .as_ref()?
+            .skills
+            .iter()
+            .find(|skill| skill.id == self.id())
+            .map(|skill| skill.description.as_str())
     }
 }
 
