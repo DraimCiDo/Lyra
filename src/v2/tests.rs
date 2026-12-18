@@ -117,6 +117,55 @@ fn failed_candidate_is_repaired_and_checked_before_explicit_apply() {
 }
 
 #[test]
+fn workflow_does_not_replace_the_owner_checker_or_publish_a_proposal() {
+    let (root, mut report) = fixture(true);
+    let store = TaskStore::create(&root.path().join("job"), &report).unwrap();
+    let guidance = workflow::Workflow::CheckedChange.guidance().unwrap();
+    let mut model = reply([
+        json!({"tool":"shell","command":"unexpected"}),
+        edit("a - b", "a + b"),
+        finish(),
+    ]);
+    let mut checker_called = false;
+    report
+        .run_with_checker(
+            &AtomicBool::new(false),
+            &mut |prompt| {
+                let mut prompt: Value = serde_json::from_str(prompt)?;
+                assert!(workflow::add_guidance(&mut prompt, Some(&guidance)));
+                assert_eq!(prompt["task"], "Repair addition");
+                model(&prompt.to_string())
+            },
+            &mut |request, proposals, _| {
+                checker_called = true;
+                assert_eq!(request.check.as_ref().unwrap().image, IMAGE);
+                assert_eq!(proposals[0].replacement, REPLACEMENT);
+                Err(io::Error::other("Configured checker unavailable"))
+            },
+            &mut |report| store.save(report),
+        )
+        .unwrap();
+    assert!(checker_called);
+    assert!(!report.events[0].ok);
+    assert!(matches!(
+        report.verification,
+        Verification::Unavailable { .. }
+    ));
+    assert!(store.apply().is_err());
+    assert_eq!(
+        fs::read_to_string(report.request.repo.join("maths.py")).unwrap(),
+        ORIGINAL
+    );
+    let saved = store.load().unwrap();
+    assert_eq!(saved.request.task, "Repair addition");
+    assert!(
+        !serde_json::to_string(&saved)
+            .unwrap()
+            .contains("workflow_guidance")
+    );
+}
+
+#[test]
 fn cancellation_resumes_without_replaying_the_completed_action() {
     let (root, mut report) = fixture(false);
     let state = root.path().join("job");

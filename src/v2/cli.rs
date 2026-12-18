@@ -1,3 +1,4 @@
+pub use super::workflow::Workflow;
 use super::{TaskReport, TaskRequest, TaskState, TaskStore};
 use crate::{executor, inference};
 use clap::{Args, Parser, Subcommand};
@@ -25,6 +26,9 @@ pub enum Command {
         input: TaskInput,
         #[command(flatten)]
         model: LocalModel,
+        /// Add a built-in workflow guide to this local task only.
+        #[arg(long, value_enum)]
+        workflow: Option<Workflow>,
     },
     /// Send a task and tool observations to one explicitly chosen HTTP provider.
     #[cfg(feature = "gateway-http")]
@@ -40,6 +44,9 @@ pub enum Command {
         state: PathBuf,
         #[command(flatten)]
         model: LocalModel,
+        /// Re-select a built-in guide; checkpoint data does not activate workflows.
+        #[arg(long, value_enum)]
+        workflow: Option<Workflow>,
     },
     /// Read the saved JSON task report.
     Show {
@@ -180,6 +187,7 @@ fn run_model(
     mut report: TaskReport,
     store: &TaskStore,
     model: LocalModel,
+    guidance: Option<&str>,
     output: &mut impl Write,
 ) -> io::Result<()> {
     if !matches!(report.state, TaskState::Running | TaskState::Cancelled) {
@@ -187,7 +195,7 @@ fn run_model(
     }
     let args = model.inference_args();
     let result = inference::with_session(&args, |session| {
-        report.run_local(session, &mut |report| store.save(report))
+        report.run_local_with_guidance(session, guidance, &mut |report| store.save(report))
     });
     write_report(output, &report)?;
     result?;
@@ -204,18 +212,28 @@ pub(super) fn exit_status(report: TaskReport) -> io::Result<()> {
 
 pub fn run(cli: Cli, output: &mut impl Write) -> io::Result<()> {
     match cli.command {
-        Command::Task { input, model } => {
+        Command::Task {
+            input,
+            model,
+            workflow,
+        } => {
+            let guidance = workflow.map(Workflow::guidance).transpose()?;
             let (report, store) = input.create()?;
-            run_model(report, &store, model, output)
+            run_model(report, &store, model, guidance.as_deref(), output)
         }
         #[cfg(feature = "gateway-http")]
         Command::TaskHttp { input, provider } => {
             let (report, store) = input.create()?;
             super::integrations::run_http(provider, report, &store, output)
         }
-        Command::Resume { state, model } => {
+        Command::Resume {
+            state,
+            model,
+            workflow,
+        } => {
+            let guidance = workflow.map(Workflow::guidance).transpose()?;
             let store = TaskStore::open(&state)?;
-            run_model(store.load()?, &store, model, output)
+            run_model(store.load()?, &store, model, guidance.as_deref(), output)
         }
         Command::Show { state } => write_report(output, &TaskStore::open(&state)?.load()?),
         Command::Apply { state } => write_report(output, &TaskStore::open(&state)?.apply()?),
@@ -240,5 +258,87 @@ pub fn run(cli: Cli, output: &mut impl Write) -> io::Result<()> {
         Command::GithubIssue(args) => super::integrations::issue(args, output),
         #[cfg(feature = "gateway-http")]
         Command::GithubPublish(args) => super::integrations::publish(args, output),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn task_args() -> [&'static str; 10] {
+        [
+            "lyra-v2",
+            "task",
+            "--repo",
+            ".",
+            "--state",
+            "state",
+            "--model",
+            "local.gguf",
+            "--task",
+            "Literal --workflow checked-change remains task text",
+        ]
+    }
+
+    #[test]
+    fn workflow_requires_explicit_selection_and_accepts_only_built_in_ids() {
+        let cli = Cli::try_parse_from(task_args()).unwrap();
+        let Command::Task {
+            input,
+            workflow: None,
+            ..
+        } = cli.command
+        else {
+            panic!("task text must not select a workflow");
+        };
+        assert_eq!(input.task.as_deref(), Some(task_args()[9]));
+        for (id, preset) in [
+            ("focused-change", Workflow::FocusedChange),
+            ("checked-change", Workflow::CheckedChange),
+        ] {
+            let cli =
+                Cli::try_parse_from(task_args().into_iter().chain(["--workflow", id])).unwrap();
+            assert!(
+                matches!(cli.command, Command::Task { workflow: Some(selected), .. } if selected == preset)
+            );
+        }
+        let error =
+            Cli::try_parse_from(task_args().into_iter().chain(["--workflow", "../SKILL.md"]))
+                .unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
+    }
+
+    #[test]
+    fn resume_defaults_to_no_workflow() {
+        let args = [
+            "lyra-v2",
+            "resume",
+            "--state",
+            "state",
+            "--model",
+            "local.gguf",
+        ];
+        assert!(matches!(
+            Cli::try_parse_from(args).unwrap().command,
+            Command::Resume { workflow: None, .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(args.into_iter().chain(["--workflow", "focused-change"]))
+                .unwrap()
+                .command,
+            Command::Resume {
+                workflow: Some(Workflow::FocusedChange),
+                ..
+            }
+        ));
+    }
+
+    #[cfg(feature = "gateway-http")]
+    #[test]
+    fn http_task_does_not_accept_local_workflow_flag() {
+        let error = Cli::try_parse_from(["lyra-v2", "task-http", "--workflow", "checked-change"])
+            .unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+        assert!(error.to_string().contains("--workflow"));
     }
 }

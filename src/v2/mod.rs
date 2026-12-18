@@ -10,6 +10,7 @@ mod migration;
 mod store;
 #[cfg(feature = "desktop")]
 mod web_search;
+mod workflow;
 
 use crate::{
     executor::{self, ExecutionRequest, VerificationResult},
@@ -204,12 +205,26 @@ impl TaskReport {
         session: &crate::inference::Session<'_>,
         checkpoint: &mut Checkpoint<'_>,
     ) -> io::Result<()> {
+        self.run_local_with_guidance(session, None, checkpoint)
+    }
+
+    fn run_local_with_guidance(
+        &mut self,
+        session: &crate::inference::Session<'_>,
+        guidance: Option<&str>,
+        checkpoint: &mut Checkpoint<'_>,
+    ) -> io::Result<()> {
         self.run(
             session.cancellation(),
             &mut |prompt| {
                 use crate::model_gateway::{Message, Role};
                 let mut input = serde_json::from_str::<Value>(prompt).map_err(io::Error::other)?;
-                let mut messages = [Message { role: Role::User, content: prompt.to_owned() }];
+                let content = if workflow::add_guidance(&mut input, guidance) {
+                    input.to_string()
+                } else {
+                    prompt.to_owned()
+                };
+                let mut messages = [Message { role: Role::User, content }];
                 while session.prompt_tokens(&messages)? > session.input_token_limit() {
                     if let Some(observations) = input["observations"].as_array_mut()
                         && observations.len() > 1

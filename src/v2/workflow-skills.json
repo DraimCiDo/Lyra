@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "skills": [
+    {
+      "id": "focused-change",
+      "description": "Constrain a coding proposal to the owner's goal.",
+      "instructions": "Identify the observable behavior the owner wants and a failure case to preserve. Read the closest implementation and relevant existing tests before proposing edits. Change the smallest coherent set of files. Leave unrelated issues untouched and mention them only if they affect the result. In the handoff, state what changed and name the relevant test or uncovered case."
+    },
+    {
+      "id": "checked-change",
+      "description": "Make the proposal easy to verify and review.",
+      "instructions": "For a bug, prefer a focused regression test that fails for the original behavior. Separate code inspection, model review, and actual checker evidence. Let Lyra run only the owner-configured check after the final proposal. If evidence is absent or outdated, do not claim a pass. Report the pending change, relevant edge cases, and what remains unverified."
+    }
+  ]
+}
