@@ -60,8 +60,12 @@ All commands print JSON.
 
 The same owner actions are available in `lyra-v2-desktop` under **Agents**: open or create a
 hub, see agents, leases and tasks, add a task from the composer (first line is the title),
-show a diff, land, reopen (the composer text is the note) or cancel, and read the inbox. Land
-is enabled only for the commit whose complete diff is on screen (a cut-off diff cannot be landed
+review a diff, land, reopen (the composer text is the note) or cancel, and read the inbox.
+`Team tasks` shows review-ready work first, unresolved dependencies, and any assigned worker.
+A live managed assignment can show a recognized configured model ID; local paths and unknown IDs
+are not displayed there. The recorded check is labeled with its exact commit and is
+distinguished from a check for another diff. `Review diff` opens the diff below its task card.
+Land is enabled only for the commit whose complete diff is on screen (a cut-off diff cannot be landed
 from the window; use the CLI). The
 view refreshes when you act or press Refresh; there is no background polling. Start it on a
 hub directly with `lyra-v2-desktop --hub <folder>`.

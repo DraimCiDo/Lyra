@@ -2,6 +2,8 @@
 //! decisions only the owner makes (add, land, reopen, cancel). Hub operations run on a
 //! background thread so a slow Git or database wait never freezes the window; the view
 //! refreshes after each operation and on demand, never on a timer.
+mod board;
+
 use super::{Hub, OWNER, Status, Task, plan, team};
 use crate::executor;
 use crate::inference;
@@ -9,6 +11,7 @@ use crate::v2::desktop::appearance::{self, ACCENT, ERROR, SUCCESS, WARNING};
 use eframe::egui::{self, RichText};
 use serde_json::Value;
 use std::{
+    collections::HashMap,
     io,
     path::{Path, PathBuf},
     sync::{
@@ -57,6 +60,7 @@ pub struct HubView {
     team_config: team::Config,
     team: Option<team::Team>,
     team_events: Vec<team::Event>,
+    team_models: HashMap<String, String>,
     next_refresh: Option<Instant>,
     plan_text: String,
     planning: bool,
@@ -170,6 +174,7 @@ impl HubView {
         }
         self.team = None;
         self.team_events.clear();
+        self.team_models.clear();
         self.plan_cancel.store(true, Ordering::Relaxed);
         self.plan_cancel = Arc::new(AtomicBool::new(false));
         self.planning = false;
@@ -282,7 +287,7 @@ impl HubView {
             ui.strong("Managed team");
             ui.label("Lyra assigns worktrees, runs workers and checks, and sends results to review. You land changes.");
             ui.add_enabled_ui(idle, |ui| {
-                egui::CollapsingHeader::new("Workers and limits").default_open(true).show(ui, |ui| {
+                egui::CollapsingHeader::new("Workers and limits").default_open(false).show(ui, |ui| {
                     let mut remove = None;
                     for (index, member) in self.team_config.members.iter_mut().enumerate() {
                         ui.push_id(index, |ui| {
@@ -349,7 +354,15 @@ impl HubView {
                         team::Team::start(folder, self.team_config.clone(), lyra)
                     })();
                     match result {
-                        Ok(team) => { self.team = Some(team); self.next_refresh = None; self.notice = "Team started".into(); }
+                        Ok(team) => {
+                            self.team_models = self.team_config.members.iter().filter_map(|member|
+                                board::model_label(member).map(|model| (member.name.clone(), model))
+                            ).collect();
+                            self.team_events.clear();
+                            self.team = Some(team);
+                            self.next_refresh = None;
+                            self.notice = "Team started".into();
+                        }
                         Err(error) => self.notice = format!("Cannot start team: {error}"),
                     }
                 }
@@ -386,7 +399,9 @@ impl HubView {
                 egui::CollapsingHeader::new("Team activity").default_open(true).show(ui, |ui| {
                     for event in self.team_events.iter().rev().take(30) {
                         ui.label(format!("{} · {}{} · {}", event.agent, event.state,
-                            event.task.map_or(String::new(), |id| format!(" · #{id}")), event.detail));
+                            event.task.map_or(String::new(), |id| format!(" · #{id}")),
+                            if event.state == "working" { "Task assigned" } else { event.detail.as_str() }
+                        ));
                     }
                 });
             }
@@ -433,10 +448,10 @@ impl HubView {
             });
             return;
         };
-        appearance::surface().show(ui, |ui| {
+        egui::CollapsingHeader::new("Connected agents and leases").show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                ui.strong("Connected agents");
+                ui.strong("Hub");
                 let configured = status["check_configured"] == true;
                 appearance::chip(
                     ui,
@@ -486,53 +501,46 @@ impl HubView {
                 );
             }
         });
-        ui.strong("Task queue");
+        ui.heading("Team tasks");
         if self.tasks.is_empty() {
             appearance::muted(ui, "Add a task to the queue below.");
         }
+        let statuses = self
+            .tasks
+            .iter()
+            .map(|task| (task.id, task.status))
+            .collect();
+        let mut cards = self
+            .tasks
+            .iter()
+            .map(|task| (task, board::blockers(task, &statuses)))
+            .collect::<Vec<_>>();
+        cards.sort_by_key(|(task, blockers)| {
+            (board::priority(task.status, !blockers.is_empty()), task.id)
+        });
+        let running = self.team.as_ref().is_some_and(team::Team::running);
         let mut action = None;
-        for task in &self.tasks {
+        for (task, blockers) in cards {
+            let task_diff = self.diff.as_ref().filter(|(id, _, _, _)| *id == task.id);
+            let model = if running {
+                board::running_model(task, &self.team_models, &self.team_events)
+            } else {
+                None
+            };
             appearance::surface().show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong(format!("#{} {}", task.id, task.title));
-                    let (label, color) = match task.status {
-                        Status::Open => ("Queued", ACCENT),
-                        Status::Claimed => ("In progress", ACCENT),
-                        Status::Review => ("Ready for review", WARNING),
-                        Status::Done => ("Landed", SUCCESS),
-                        Status::Cancelled => ("Cancelled", WARNING),
-                    };
-                    appearance::chip(ui, label, color);
-                    if let Some(check) = &task.check {
-                        let passed = check["passed"] == true;
-                        appearance::chip(
-                            ui,
-                            if passed {
-                                "Check passed"
-                            } else {
-                                "Check failed"
-                            },
-                            if passed { SUCCESS } else { ERROR },
-                        );
-                    }
-                });
-                if let Some(owner) = &task.owner {
-                    appearance::muted(ui, owner);
-                }
+                board::metadata(ui, task, &blockers, model, task_diff.map(|(_, commit, _, _)| commit.as_str()));
                 if !task.summary.is_empty() {
                     ui.label(&task.summary);
                 }
                 let idle = self.pending.is_none();
-                let reviewed = self
-                    .diff
-                    .as_ref()
-                    .filter(|(id, _, _, truncated)| *id == task.id && !*truncated)
+                let reviewed = task_diff
+                    .filter(|(_, _, _, truncated)| !*truncated)
                     .map(|(_, commit, ..)| commit.clone());
                 ui.horizontal_wrapped(|ui| match task.status {
                     Status::Review => {
                         if ui
-                            .add_enabled(idle, egui::Button::new("View diff").small())
+                            .add_enabled(idle, appearance::primary("Review diff").small())
                             .clicked()
                         {
                             action = Some(("diff", task.id, None));
@@ -543,7 +551,7 @@ impl HubView {
                         );
                         if reviewed.is_none() {
                             land.clone().on_disabled_hover_text(
-                                "View the whole diff first. A cut-off diff cannot be landed here; review it with 'hub diff' and land with 'hub land --commit'.",
+                                "Review the whole diff first. A cut-off diff cannot be landed here; review it with 'hub diff' and land with 'hub land --commit'.",
                             );
                         }
                         if land.clicked() {
@@ -568,6 +576,31 @@ impl HubView {
                     Status::Done | Status::Cancelled => {}
                 });
             });
+            if let Some((id, commit, patch, truncated)) = task_diff {
+                egui::CollapsingHeader::new(format!(
+                    "Diff of task {id} · commit {}",
+                    &commit[..commit.len().min(12)]
+                ))
+                .default_open(true)
+                .show(ui, |ui| {
+                    if *truncated {
+                        ui.label(
+                            RichText::new("This diff is cut off; Land is disabled for it.")
+                                .color(WARNING),
+                        );
+                    }
+                    for line in patch.lines() {
+                        let color = if line.starts_with('+') {
+                            SUCCESS
+                        } else if line.starts_with('-') {
+                            ERROR
+                        } else {
+                            ui.visuals().text_color()
+                        };
+                        ui.label(RichText::new(line).monospace().color(color));
+                    }
+                });
+            }
         }
         match action {
             Some(("diff", id, _)) => self.spawn(move |hub| {
@@ -600,31 +633,6 @@ impl HubView {
                 Ok(Outcome::Done(format!("Task {id} cancelled")))
             }),
             _ => {}
-        }
-        if let Some((id, commit, patch, truncated)) = &self.diff {
-            egui::CollapsingHeader::new(format!(
-                "Diff of task {id} · commit {}",
-                &commit[..commit.len().min(12)]
-            ))
-            .default_open(true)
-            .show(ui, |ui| {
-                if *truncated {
-                    ui.label(
-                        RichText::new("This diff is cut off; Land is disabled for it.")
-                            .color(WARNING),
-                    );
-                }
-                for line in patch.lines() {
-                    let color = if line.starts_with('+') {
-                        SUCCESS
-                    } else if line.starts_with('-') {
-                        ERROR
-                    } else {
-                        ui.visuals().text_color()
-                    };
-                    ui.label(RichText::new(line).monospace().color(color));
-                }
-            });
         }
         if !self.inbox.is_empty() {
             ui.add_space(6.0);
@@ -681,6 +689,123 @@ mod tests {
             view.poll();
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    fn render(
+        view: &mut HubView,
+        context: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> Vec<(String, egui::Pos2)> {
+        fn collect(shape: egui::Shape, output: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::Shape::Text(text) => output.push((
+                    text.galley.text().to_owned(),
+                    text.visual_bounding_rect().center(),
+                )),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect(shape, output);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut output = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 900.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| view.body(ui, "", None),
+        );
+        // This fixture inspects egui geometry and pointer routing without a GPU renderer.
+        output.textures_delta.clear();
+        let mut text = Vec::new();
+        for clipped in output.shapes {
+            collect(clipped.shape, &mut text);
+        }
+        text
+    }
+
+    #[test]
+    fn team_board_renders_check_and_blocker_and_opens_actual_review_diff() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = hub_folder(root.path(), "board");
+        let owner = Hub::open(&folder, OWNER, None).unwrap();
+        let review = owner
+            .create_task("Review this change", "Work", &[])
+            .unwrap();
+        owner
+            .create_task("Blocked follow-up", "Wait", &[review])
+            .unwrap();
+        let mut worker =
+            Hub::open_agent(&folder, "worker", crate::v2::hub::AgentKind::Lyra).unwrap();
+        let task = worker.claim(Some(review)).unwrap();
+        let worktree = task.worktree.unwrap();
+        std::fs::write(worktree.join("a.txt"), "a\nreviewed replacement\n").unwrap();
+        git::ok(&worktree, &["add", "a.txt"]).unwrap();
+        git::ok(&worktree, &["commit", "-q", "-m", "update"]).unwrap();
+        worker
+            .update(review, Status::Review, "Ready to look at")
+            .unwrap();
+        let head = git::head(&worktree).unwrap();
+        let check = serde_json::json!({
+            "head": head, "passed": true, "clean": true, "output": "must not render raw check output"
+        });
+        owner
+            .connection
+            .execute(
+                "UPDATE tasks SET check_result=?1 WHERE id=?2",
+                rusqlite::params![check.to_string(), review],
+            )
+            .unwrap();
+
+        let mut view = HubView::default();
+        view.switch(folder);
+        settle(&mut view);
+        let context = egui::Context::default();
+        let text = render(&mut view, &context, Vec::new());
+        let index = |needle: &str| text.iter().position(|(label, _)| label == needle).unwrap();
+        assert!(index(&format!("#{review} Review this change")) < index("Blocked"));
+        index(&format!("Waiting for #{review} (awaiting review)"));
+        index("Worker: worker");
+        index("Configured model: Unknown");
+        index("Recorded check: passed");
+        index(&head);
+        assert!(
+            text.iter()
+                .all(|(label, _)| !label.contains("must not render raw check output"))
+        );
+        let pos = text[index("Review diff")].1;
+        render(&mut view, &context, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            render(
+                &mut view,
+                &context,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+        settle(&mut view);
+        let (reviewed, commit, patch, truncated) = view.diff.as_ref().unwrap();
+        assert_eq!(
+            (*reviewed, commit.as_str(), *truncated),
+            (review, head.as_str(), false)
+        );
+        assert!(patch.contains("+reviewed replacement"));
+        let text = render(&mut view, &context, Vec::new());
+        assert!(
+            text.iter()
+                .any(|(label, _)| label == "+reviewed replacement")
+        );
+        assert_eq!(owner.task(review).unwrap().status, Status::Review);
     }
 
     #[test]
