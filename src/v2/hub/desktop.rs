@@ -4,7 +4,7 @@
 //! refreshes after each operation and on demand, never on a timer.
 mod board;
 
-use super::{Hub, OWNER, Status, Task, plan, team};
+use super::{Hub, OWNER, Status, Task, TaskInboxReceipt, now, plan, team};
 use crate::executor;
 use crate::inference;
 use crate::v2::desktop::appearance::{self, ACCENT, ERROR, SUCCESS, WARNING};
@@ -24,7 +24,7 @@ use std::{
 
 /// What a finished background operation produced.
 enum Outcome {
-    Loaded(Value, Vec<Task>),
+    Loaded(Value, Vec<Task>, HashMap<i64, TaskInboxReceipt>),
     Done(String),
     Diff {
         id: i64,
@@ -50,6 +50,7 @@ pub struct HubView {
     generation: u64,
     status: Option<Value>,
     tasks: Vec<Task>,
+    receipts: HashMap<i64, TaskInboxReceipt>,
     inbox: Vec<Value>,
     /// The diff the owner is looking at: task, exact commit, patch, and whether it was cut.
     diff: Option<(i64, String, String, bool)>,
@@ -110,9 +111,10 @@ impl HubView {
                 self.planning = false;
                 self.notice = "Review and edit the proposed tasks before approving.".into();
             }
-            Ok(Outcome::Loaded(status, tasks)) => {
+            Ok(Outcome::Loaded(status, tasks, receipts)) => {
                 self.status = Some(status);
                 self.tasks = tasks;
+                self.receipts = receipts;
             }
             Ok(Outcome::Done(message)) => {
                 if message.starts_with("Approved ") {
@@ -184,6 +186,7 @@ impl HubView {
         self.pending = None;
         self.status = None;
         self.tasks.clear();
+        self.receipts.clear();
         self.inbox.clear();
         self.diff = None;
         self.notice.clear();
@@ -203,7 +206,13 @@ impl HubView {
     }
 
     pub fn refresh(&mut self) {
-        self.spawn(|hub| Ok(Outcome::Loaded(hub.status()?, hub.tasks(None)?)));
+        self.spawn(|hub| {
+            Ok(Outcome::Loaded(
+                hub.status()?,
+                hub.tasks(None)?,
+                hub.task_inbox_receipts()?,
+            ))
+        });
         self.last_was_refresh = self.pending.is_some();
     }
 
@@ -266,7 +275,8 @@ impl HubView {
                     self.refresh();
                 }
                 if ui
-                    .add_enabled(!self.busy(), egui::Button::new("Inbox"))
+                    .add_enabled(!self.busy(), egui::Button::new("View inbox"))
+                    .on_hover_text("Preview messages without marking them read.")
                     .clicked()
                 {
                     self.spawn(|hub| Ok(Outcome::Inbox(hub.recent_messages(100)?)));
@@ -436,6 +446,32 @@ impl HubView {
         }
     }
 
+    fn show_task_receipt(ui: &mut egui::Ui, receipt: &TaskInboxReceipt) {
+        let age = now().saturating_sub(receipt.at).max(0);
+        let age = match age {
+            0..=59 => "less than a minute ago".into(),
+            60..=3599 => format!("{} min ago", age / 60),
+            3600..=86399 => format!("{} h ago", age / 3600),
+            _ => format!("{} d ago", age / 86400),
+        };
+        let mut preview = receipt.preview.clone();
+        let limit = preview.char_indices().nth(160).map(|(index, _)| index);
+        if let Some(limit) = limit {
+            preview.truncate(limit);
+            preview.push('…');
+        }
+        let preview = preview.split_whitespace().collect::<Vec<_>>().join(" ");
+        ui.horizontal_wrapped(|ui| {
+            appearance::chip(
+                ui,
+                &format!("Owner inbox: {} unread", receipt.unread),
+                ACCENT,
+            );
+            appearance::muted(ui, format!("Latest note from {} · {age}", receipt.sender));
+        });
+        ui.label(preview);
+    }
+
     pub fn body(&mut self, ui: &mut egui::Ui, note: &str, model: Option<inference::GenerateArgs>) {
         if self.status.is_some() {
             self.team_controls(ui, note, model);
@@ -532,6 +568,9 @@ impl HubView {
                 board::metadata(ui, task, &blockers, model, task_diff.map(|(_, commit, _, _)| commit.as_str()));
                 if !task.summary.is_empty() {
                     ui.label(&task.summary);
+                }
+                if let Some(receipt) = self.receipts.get(&task.id) {
+                    Self::show_task_receipt(ui, receipt);
                 }
                 let idle = self.pending.is_none();
                 let reviewed = task_diff
@@ -806,6 +845,53 @@ mod tests {
                 .any(|(label, _)| label == "+reviewed replacement")
         );
         assert_eq!(owner.task(review).unwrap().status, Status::Review);
+    }
+
+    #[test]
+    fn task_cards_preview_owner_notes_without_acknowledging_or_landing() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = hub_folder(root.path(), "notes");
+        let owner = Hub::open(&folder, OWNER, None).unwrap();
+        let id = owner.create_task("Needs attention", "Work", &[]).unwrap();
+        let worker = Hub::open_agent(&folder, "worker", crate::v2::hub::AgentKind::Lyra).unwrap();
+        worker.send(Some(OWNER), Some(id), "Earlier note").unwrap();
+        worker
+            .send(Some("peer"), Some(id), "Not addressed to the owner")
+            .unwrap();
+        worker.send(None, Some(id), "Review\nthis change").unwrap();
+
+        let mut view = HubView::default();
+        view.switch(folder);
+        settle(&mut view);
+        let context = egui::Context::default();
+        let text = render(&mut view, &context, Vec::new());
+        assert!(
+            text.iter()
+                .any(|(label, _)| label == "Owner inbox: 2 unread")
+        );
+        assert!(
+            text.iter()
+                .any(|(label, _)| label.starts_with("Latest note from worker"))
+        );
+        assert!(text.iter().any(|(label, _)| label == "Review this change"));
+        assert!(
+            text.iter()
+                .all(|(label, _)| !label.contains("Not addressed"))
+        );
+        assert!(
+            text.iter()
+                .all(|(label, _)| !label.contains("Earlier note"))
+        );
+        assert_eq!(owner.read(100).unwrap().len(), 2);
+
+        view.refresh();
+        settle(&mut view);
+        let text = render(&mut view, &context, Vec::new());
+        assert!(
+            text.iter()
+                .all(|(label, _)| !label.starts_with("Owner inbox:"))
+        );
+        assert_eq!(owner.task(id).unwrap().status, Status::Open);
     }
 
     #[test]

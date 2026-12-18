@@ -60,11 +60,15 @@ All commands print JSON.
 
 The same owner actions are available in `lyra-v2-desktop` under **Agents**: open or create a
 hub, see agents, leases and tasks, add a task from the composer (first line is the title),
-review a diff, land, reopen (the composer text is the note) or cancel, and read the inbox.
+review a diff, land, reopen (the composer text is the note) or cancel, and preview the inbox.
 `Team tasks` shows review-ready work first, unresolved dependencies, and any assigned worker.
 A live managed assignment can show a recognized configured model ID; local paths and unknown IDs
 are not displayed there. The recorded check is labeled with its exact commit and is
 distinguished from a check for another diff. `Review diff` opens the diff below its task card.
+A task card also shows the unread count and a short preview of the latest note
+addressed to the owner or broadcast on that task. The board and **View inbox**
+do not mark messages read; the owner CLI command `hub inbox` advances the existing
+inbox cursor. Refresh the board to see that change. Notes are not permission or check evidence.
 Land is enabled only for the commit whose complete diff is on screen (a cut-off diff cannot be landed
 from the window; use the CLI). The
 view refreshes when you act or press Refresh; there is no background polling. Start it on a

@@ -233,6 +233,49 @@ fn messages_reach_their_recipients_once() {
     assert_eq!(owner.read(10).unwrap().len(), 2);
 }
 
+#[cfg(feature = "desktop")]
+#[test]
+fn task_receipts_use_the_owner_inbox_cursor_without_consuming_it() {
+    let fixture = fixture(None);
+    let owner = owner(&fixture);
+    let first = owner.create_task("First", "One", &[]).unwrap();
+    let second = owner.create_task("Second", "Two", &[]).unwrap();
+    let alice = agent(&fixture, "alice");
+    let bob = agent(&fixture, "bob");
+
+    alice
+        .send(Some(OWNER), Some(first), "Initial owner note")
+        .unwrap();
+    alice
+        .send(Some("bob"), Some(first), "Private peer note")
+        .unwrap();
+    bob.send(Some(OWNER), Some(second), "Other task note")
+        .unwrap();
+    bob.send(None, Some(first), &"🟢".repeat(200)).unwrap();
+    owner.send(None, Some(first), "Owner's own note").unwrap();
+    bob.send(None, None, "General inbox note").unwrap();
+
+    let receipts = owner.task_inbox_receipts().unwrap();
+    assert_eq!(receipts.len(), 2);
+    assert_eq!(receipts[&first].unread, 2);
+    assert_eq!(receipts[&first].sender, "bob");
+    assert_eq!(receipts[&first].preview.chars().count(), 161);
+    assert!(receipts[&first].at > 0);
+    assert_eq!(receipts[&second].unread, 1);
+    assert!(alice.task_inbox_receipts().is_err());
+    assert_eq!(owner.recent_messages(100).unwrap().len(), 4);
+    assert_eq!(owner.task_inbox_receipts().unwrap()[&first].unread, 2);
+
+    let read = owner.read(1).unwrap();
+    assert_eq!(read[0]["body"], "Initial owner note");
+    let receipts = owner.task_inbox_receipts().unwrap();
+    assert_eq!(receipts[&first].unread, 1);
+    assert_eq!(receipts[&second].unread, 1);
+    assert_eq!(owner.read(100).unwrap().len(), 3);
+    assert!(owner.task_inbox_receipts().unwrap().is_empty());
+    assert_eq!(owner.task(first).unwrap().status, Status::Open);
+}
+
 #[test]
 fn landing_merges_only_a_clean_reviewed_branch_into_a_clean_base() {
     let fixture = fixture(None);

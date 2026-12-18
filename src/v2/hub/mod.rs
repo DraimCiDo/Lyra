@@ -180,6 +180,15 @@ pub struct Task {
     pub check: Option<Value>,
 }
 
+/// A preview of the newest unread owner-visible note attached to one task.
+#[cfg(feature = "desktop")]
+pub(super) struct TaskInboxReceipt {
+    unread: usize,
+    sender: String,
+    at: i64,
+    preview: String,
+}
+
 /// The result of the owner-configured check for one exact branch commit.
 #[derive(Debug, Serialize, serde::Deserialize)]
 struct CheckRecord {
@@ -996,6 +1005,43 @@ impl Hub {
                     "to": row.get::<_, Option<String>>(2)?, "task": row.get::<_, Option<i64>>(3)?,
                     "body": row.get::<_, String>(4)?, "at": row.get::<_, i64>(5)?,
                 }))
+            })
+            .map_err(db)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(db)
+    }
+
+    /// Reuse the owner's real inbox cursor without marking anything read.
+    #[cfg(feature = "desktop")]
+    fn task_inbox_receipts(&self) -> io::Result<std::collections::HashMap<i64, TaskInboxReceipt>> {
+        if self.agent != OWNER {
+            return Err(error("Only the owner can view these task inbox receipts"));
+        }
+        let mut statement = self
+            .connection
+            .prepare(
+                "WITH unread AS (
+                     SELECT task, sender, created_at, substr(body, 1, 161) AS preview,
+                         count(*) OVER (PARTITION BY task) AS unread_count,
+                         row_number() OVER (PARTITION BY task ORDER BY id DESC) AS position
+                     FROM messages
+                     WHERE task IS NOT NULL AND sender<>?1 AND (recipient IS NULL OR recipient=?1)
+                         AND id>coalesce((SELECT last_message FROM cursors WHERE agent=?1), 0)
+                 )
+                 SELECT task, sender, created_at, preview, unread_count FROM unread WHERE position=1",
+            )
+            .map_err(db)?;
+        statement
+            .query_map([OWNER], |row| {
+                Ok((
+                    row.get(0)?,
+                    TaskInboxReceipt {
+                        sender: row.get(1)?,
+                        at: row.get(2)?,
+                        preview: row.get(3)?,
+                        unread: row.get::<_, u32>(4)? as usize,
+                    },
+                ))
             })
             .map_err(db)?
             .collect::<rusqlite::Result<_>>()
