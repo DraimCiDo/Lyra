@@ -14,6 +14,7 @@ from argparse import Namespace
 from unittest.mock import patch
 import evaluate
 import evaluate_models
+import validate_corpus
 from collections import Counter
 
 
@@ -46,6 +47,25 @@ class SuiteIntegrity(unittest.TestCase):
         subprocess.run(["git", "-C", str(repository), "-c", "core.autocrlf=true", "checkout-index",
                         f"--prefix={export.as_posix()}/", "--", *paths], check=True, capture_output=True, timeout=15)
         evaluate.load_suite(export / "evals/python-multifile/suite.json")
+
+    def test_corpus_requires_completed_host_and_docker_evidence(self):
+        def status(wrapper, body, expected=1, timeout=False):
+            return validate_corpus.variant_evidence(
+                {"exit_code": wrapper, "timed_out": timeout, "body": body}, expected, "docker")[0]
+
+        good = {"exit_code": 1, "cleanup_confirmed": True, "timed_out": False, "cancelled": False}
+        self.assertEqual(status(1, good), "validated")  # completed negative control
+        self.assertEqual(status(0, dict(good, exit_code=0)), "mismatch")  # unexpected green
+        self.assertEqual(status(1, good, timeout=True), "blocked")
+        self.assertEqual(status(1, dict(good, cleanup_confirmed=False)), "blocked")
+        self.assertEqual(status(0, good), "blocked")  # wrapper/body disagree
+        self.assertEqual(status(1, None), "blocked")  # e.g. daemon preflight refused
+        self.assertEqual(status(1, []), "blocked")
+        self.assertEqual(status(0, dict(good, exit_code=False), expected=0), "blocked")
+        self.assertEqual(status(1, {"exit_code": 1, "cleanup_confirmed": True}), "blocked")
+        complete = {"exit_code": 1, "timed_out": False}
+        self.assertEqual(validate_corpus.variant_evidence(complete, 1, "trusted-host")[0], "validated")
+        self.assertEqual(validate_corpus.variant_evidence(dict(complete, timed_out=True), 1, "trusted-host")[0], "blocked")
 
     def test_project_corpus_pins_references_and_separates_sdk_gates(self):
         repository = Path(__file__).resolve().parents[1]
