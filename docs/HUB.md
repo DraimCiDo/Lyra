@@ -28,8 +28,10 @@ native Windows.
 - **Landing.** `lyra-v2 hub land --task N` merges the branch into the base branch of your
   project only if the task is in `review`, its worktree is committed and your checkout is on the base branch
   without uncommitted changes. With a configured check, Lyra fast-forwards to the exact commit
-  whose current snapshot passed. Integrate any newer base into the task branch and rerun the check
-  first. Without a configured check, Lyra creates a merge commit and aborts conflicting merges.
+  whose current snapshot passed. If another task lands first, integrate the new base into the
+  second task's worktree, review its new commit with `hub diff`, then use `hub check` with that
+  exact commit before landing. The task stays under review and no worker or model is started.
+  Without a configured check, Lyra creates a merge commit and aborts conflicting merges.
   `--commit` must be the commit you reviewed; if the agent moved the branch after your review,
   nothing is merged. If a landing stops after Git moved the base, run `land` again (with the
   reviewed commit): Lyra recognizes the recorded commit in the base and marks the task done.
@@ -48,6 +50,7 @@ lyra-v2 hub --hub C:\work\app-hub add --title "Document export" --description ".
 lyra-v2 hub --hub C:\work\app-hub status
 lyra-v2 hub --hub C:\work\app-hub tasks --status review
 lyra-v2 hub --hub C:\work\app-hub diff --task 1        # prints the branch commit to review
+lyra-v2 hub --hub C:\work\app-hub check --task 1 --commit <commit from diff> # if a recheck is needed
 lyra-v2 hub --hub C:\work\app-hub land --task 1 --commit <commit from diff>
 lyra-v2 hub --hub C:\work\app-hub unblock --task 2      # drop cancelled dependencies
 lyra-v2 hub --hub C:\work\app-hub reopen --task 2 --note "Tests fail on Windows paths"
@@ -70,7 +73,8 @@ addressed to the owner or broadcast on that task. The board and **View inbox**
 do not mark messages read; the owner CLI command `hub inbox` advances the existing
 inbox cursor. Refresh the board to see that change. Notes are not permission or check evidence.
 Land is enabled only for the commit whose complete diff is on screen (a cut-off diff cannot be landed
-from the window; use the CLI). The
+from the window; use the CLI). If the base advanced, integrate it in the task worktree and run
+the owner CLI recheck above, then refresh Desktop and review the new diff. The
 view refreshes when you act or press Refresh; there is no background polling. Start it on a
 hub directly with `lyra-v2-desktop --hub <folder>`.
 

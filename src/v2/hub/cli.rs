@@ -49,6 +49,14 @@ enum HubCommand {
         #[arg(long)]
         task: i64,
     },
+    /// Rerun the configured check on the owner's exact reviewed commit.
+    Check {
+        #[arg(long)]
+        task: i64,
+        /// The exact commit from `hub diff` after integrating the current base.
+        #[arg(long)]
+        commit: String,
+    },
     /// Merge a reviewed task into the base branch of the project.
     Land {
         #[arg(long)]
@@ -161,6 +169,26 @@ pub fn run(args: HubArgs, output: &mut impl Write) -> io::Result<()> {
         ),
         HubCommand::Tasks { status } => print(output, &owner()?.tasks(status)?),
         HubCommand::Diff { task } => print(output, &owner()?.diff(task, 512 * 1024)?),
+        HubCommand::Check { task, commit } => {
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let signal = cancel.clone();
+            ctrlc::set_handler(move || signal.store(true, std::sync::atomic::Ordering::Relaxed))
+                .map_err(io::Error::other)?;
+            let result = owner()?.check_review(task, &commit, &cancel)?;
+            print(output, &result)?;
+            if result["passed"] == true && result["clean"] == true {
+                Ok(())
+            } else if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Check cancelled",
+                ))
+            } else {
+                Err(io::Error::other(
+                    "The configured check did not pass on the reviewed snapshot",
+                ))
+            }
+        }
         HubCommand::Land { task, commit } => print(output, &owner()?.land(task, &commit)?),
         HubCommand::Reopen { task, note } => print(output, &owner()?.reopen(task, &note)?),
         HubCommand::Cancel { task } => print(output, &owner()?.cancel(task)?),

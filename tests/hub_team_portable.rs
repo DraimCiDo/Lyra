@@ -1,7 +1,7 @@
 use lyra::{
     executor::ExecutionRequest,
     v2::hub::{
-        Hub, OWNER, Status,
+        AgentKind, Hub, OWNER, Status,
         team::{Config, Member, Provider},
     },
 };
@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::{
     env, fs,
     path::Path,
-    process::{Command, Stdio},
+    process::{Command, Output, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -76,7 +76,7 @@ fn managed_team_review_keeps_a_failed_peer_worktree_on_linux_and_windows() {
             image: format!("lyra-test-fixture.invalid/check@sha256:{}", "0".repeat(64)),
             program: "verify-fixture".into(),
             args: vec![],
-            timeout_secs: 5,
+            timeout_secs: 15,
             memory_mib: 256,
         }),
     )
@@ -112,27 +112,33 @@ fn managed_team_review_keeps_a_failed_peer_worktree_on_linux_and_windows() {
     let path = env::var_os("PATH").unwrap_or_default();
     let path = env::join_paths(std::iter::once(fixture_dir.clone()).chain(env::split_paths(&path)))
         .unwrap();
-    let mut process = Command::new(&lyra)
-        .args(["hub", "--hub"])
-        .arg(&hub_path)
+    let hub_cli = || {
+        let mut command = Command::new(&lyra);
+        command
+            .args(["hub", "--hub"])
+            .arg(&hub_path)
+            .current_dir(&fixture_dir)
+            .env("LYRA_MANAGED_FIXTURE_BARRIERS", &barriers)
+            .env_remove("LYRA_MANAGED_FIXTURE_CHECK_MODE")
+            .env("PATH", &path)
+            // Should lookup resolve a real Docker installation unexpectedly, it must
+            // neither use a saved context nor see a real daemon.
+            .env_remove("DOCKER_CONTEXT")
+            .env("DOCKER_CONFIG", root.path().join("unused-docker-config"))
+            .env("DOCKER_HOST", "tcp://127.0.0.1:1")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                root.path().join("no-global-git-config"),
+            )
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    };
+    let mut process = hub_cli()
         .args(["team", "--config"])
         .arg(&config_file)
-        .current_dir(&fixture_dir)
-        .env("LYRA_MANAGED_FIXTURE_BARRIERS", &barriers)
-        .env("PATH", path)
-        // Should lookup resolve a real Docker installation unexpectedly, it must
-        // neither use a saved context nor see a real daemon.
-        .env_remove("DOCKER_CONTEXT")
-        .env("DOCKER_CONFIG", root.path().join("unused-docker-config"))
-        .env("DOCKER_HOST", "tcp://127.0.0.1:1")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env(
-            "GIT_CONFIG_GLOBAL",
-            root.path().join("no-global-git-config"),
-        )
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(45);
@@ -225,4 +231,169 @@ fn managed_team_review_keeps_a_failed_peer_worktree_on_linux_and_windows() {
     assert_eq!(git(&repo, &["rev-parse", "HEAD"]), base);
     assert_eq!(fs::read(repo.join("answer.txt")).unwrap(), b"original\n");
     assert!(!hub_path.join("team.lock").exists());
+
+    owner_recheck_after_sibling_lands(
+        &hub,
+        &hub_path,
+        &repo,
+        &barriers,
+        &checked_worktree,
+        checked_id,
+        hub_cli,
+    );
+}
+
+fn owner_recheck_after_sibling_lands(
+    hub: &Hub,
+    hub_path: &Path,
+    repo: &Path,
+    barriers: &Path,
+    checked_worktree: &Path,
+    checked_id: i64,
+    hub_cli: impl Fn() -> Command,
+) {
+    let commit_command = |verb: &str, task: i64, commit: &str| {
+        let mut command = hub_cli();
+        command.args([verb, "--task", &task.to_string(), "--commit", commit]);
+        command
+    };
+    let expect_pass = |output: Output, commit: &str| {
+        assert!(output.status.success(), "{output:?}");
+        let record: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(record["head"], commit);
+        assert_eq!(record["passed"], true, "{record:?}");
+        assert_eq!(record["clean"], true, "{record:?}");
+    };
+    let expect_refusal = |output: Output, text: &str| {
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(text),
+            "{output:?}"
+        );
+    };
+    let checked_head = git(checked_worktree, &["rev-parse", "HEAD"]);
+    let sibling_id = hub
+        .create_task("Independent sibling", "Fixture", &[])
+        .unwrap();
+    let mut sibling = Hub::open_agent(hub_path, "sibling-fixture", AgentKind::Other).unwrap();
+    let sibling_tree = sibling.claim(Some(sibling_id)).unwrap().worktree.unwrap();
+    fs::write(sibling_tree.join("sibling.txt"), b"independent sibling\n").unwrap();
+    git(&sibling_tree, &["add", "--", "sibling.txt"]);
+    git(&sibling_tree, &["commit", "-qm", "Independent sibling"]);
+    sibling.update(sibling_id, Status::Review, "Ready").unwrap();
+    let sibling_head = git(&sibling_tree, &["rev-parse", "HEAD"]);
+    expect_pass(
+        commit_command("check", sibling_id, &sibling_head)
+            .output()
+            .unwrap(),
+        &sibling_head,
+    );
+    let landed = commit_command("land", sibling_id, &sibling_head)
+        .output()
+        .unwrap();
+    assert!(landed.status.success(), "{landed:?}");
+    assert_eq!(git(repo, &["rev-parse", "HEAD"]), sibling_head);
+    expect_refusal(
+        commit_command("land", checked_id, &checked_head)
+            .output()
+            .unwrap(),
+        "The base advanced",
+    );
+    expect_refusal(
+        commit_command("check", checked_id, &checked_head)
+            .output()
+            .unwrap(),
+        "integrate it before rechecking",
+    );
+
+    git(checked_worktree, &["merge", "--no-edit", "main"]);
+    let new_head = git(checked_worktree, &["rev-parse", "HEAD"]);
+    assert_ne!(checked_head, new_head);
+    let diff = hub.diff(checked_id, 4096).unwrap();
+    assert_eq!(diff["commit"], new_head);
+    assert!(!diff["patch"].as_str().unwrap().contains("sibling.txt"));
+    expect_refusal(
+        commit_command("check", checked_id, &checked_head)
+            .output()
+            .unwrap(),
+        "review commit has moved",
+    );
+    assert_eq!(
+        hub.task(checked_id).unwrap().check.unwrap()["head"],
+        checked_head
+    );
+    expect_refusal(
+        commit_command("land", checked_id, &new_head)
+            .output()
+            .unwrap(),
+        "has not passed on the current branch commit",
+    );
+
+    let failure = commit_command("check", checked_id, &new_head)
+        .env("LYRA_MANAGED_FIXTURE_CHECK_MODE", "failed")
+        .output()
+        .unwrap();
+    assert!(!failure.status.success(), "{failure:?}");
+    let record: Value = serde_json::from_slice(&failure.stdout).unwrap();
+    assert_eq!(record["head"], new_head);
+    assert_eq!(record["passed"], false);
+    assert_eq!(hub.task(checked_id).unwrap().status, Status::Review);
+    expect_refusal(
+        commit_command("land", checked_id, &new_head)
+            .output()
+            .unwrap(),
+        "has not passed on the current branch commit",
+    );
+    assert_eq!(git(repo, &["rev-parse", "HEAD"]), sibling_head);
+
+    // A check that cannot start must not leave the previous successful receipt usable.
+    expect_pass(
+        commit_command("check", checked_id, &new_head)
+            .output()
+            .unwrap(),
+        &new_head,
+    );
+    let unavailable = commit_command("check", checked_id, &new_head)
+        .env("LYRA_MANAGED_FIXTURE_CHECK_MODE", "unavailable")
+        .output()
+        .unwrap();
+    assert!(!unavailable.status.success(), "{unavailable:?}");
+    assert!(hub.task(checked_id).unwrap().check.is_none());
+
+    // A delayed failed request must not replace a successful newer receipt for the same commit.
+    let mut late = commit_command("check", checked_id, &new_head)
+        .env("LYRA_MANAGED_FIXTURE_CHECK_MODE", "late-failed")
+        .spawn()
+        .unwrap();
+    let waiting = Instant::now();
+    while !barriers.join("late-check-waiting").is_file() {
+        if waiting.elapsed() >= Duration::from_secs(10) {
+            let _ = late.kill();
+            panic!("fake checker did not start: {:?}", late.wait_with_output());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    expect_pass(
+        commit_command("check", checked_id, &new_head)
+            .output()
+            .unwrap(),
+        &new_head,
+    );
+    fs::write(barriers.join("allow-late-check-failure"), b"go").unwrap();
+    expect_refusal(late.wait_with_output().unwrap(), "newer check superseded");
+    assert_eq!(hub.task(checked_id).unwrap().check.unwrap()["passed"], true);
+
+    expect_refusal(
+        commit_command("land", checked_id, &checked_head)
+            .output()
+            .unwrap(),
+        "was reviewed; review it again",
+    );
+    let landed = commit_command("land", checked_id, &new_head)
+        .output()
+        .unwrap();
+    assert!(landed.status.success(), "{landed:?}");
+    assert_eq!(git(repo, &["rev-parse", "HEAD"]), new_head);
+    assert_eq!(fs::read(repo.join("answer.txt")).unwrap(), b"checked\n");
+    assert_eq!(hub.task(checked_id).unwrap().status, Status::Done);
 }

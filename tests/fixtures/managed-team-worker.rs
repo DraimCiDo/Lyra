@@ -15,9 +15,14 @@ fn barriers() -> PathBuf {
         .into()
 }
 
-fn fake_checker(args: &[String]) {
+fn fake_checker(args: &[String]) -> ExitCode {
     let phase = args[0].as_str();
-    fs::write(barriers().join(format!("checker-{phase}")), b"called").unwrap();
+    let barriers = barriers();
+    let mode = env::var("LYRA_MANAGED_FIXTURE_CHECK_MODE").unwrap_or_default();
+    fs::write(barriers.join(format!("checker-{phase}")), b"called").unwrap();
+    if phase == "info" && mode == "unavailable" {
+        return ExitCode::FAILURE;
+    }
     match phase {
         "info" => println!(
             "{}",
@@ -35,13 +40,32 @@ fn fake_checker(args: &[String]) {
                 .and_then(|arg| arg.strip_suffix(",dst=/source,readonly"))
                 .map(Path::new)
                 .expect("Lyra must pass a read-only candidate snapshot");
-            assert_eq!(fs::read(source.join("answer.txt")).unwrap(), b"checked\n");
+            let answer = fs::read(source.join("answer.txt")).unwrap();
+            let sibling = fs::read(source.join("sibling.txt"));
+            if answer == b"original\n" {
+                assert_eq!(sibling.unwrap(), b"independent sibling\n");
+            } else {
+                assert_eq!(answer, b"checked\n");
+            }
             assert!(!source.join("retained.txt").exists());
+            if mode == "late-failed" {
+                fs::write(barriers.join("late-check-waiting"), b"ready").unwrap();
+                let start = Instant::now();
+                while !barriers.join("allow-late-check-failure").is_file() {
+                    assert!(start.elapsed() < Duration::from_secs(12));
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+            if mode == "failed" || mode == "late-failed" {
+                eprintln!("fixture rejected these bytes");
+                return ExitCode::FAILURE;
+            }
             println!("fixture checked exact candidate bytes");
         }
         "rm" if args.get(1).is_some_and(|arg| arg == "--force") => {}
         _ => panic!("unexpected Docker fixture command"),
     }
+    ExitCode::SUCCESS
 }
 
 fn main() -> ExitCode {
@@ -50,8 +74,7 @@ fn main() -> ExitCode {
         .first()
         .is_some_and(|arg| matches!(arg.as_str(), "info" | "image" | "run" | "rm"))
     {
-        fake_checker(&args);
-        return ExitCode::SUCCESS;
+        return fake_checker(&args);
     }
 
     let model = args

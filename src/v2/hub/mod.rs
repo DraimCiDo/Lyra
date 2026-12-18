@@ -1146,6 +1146,99 @@ impl Hub {
     /// Run the owner-configured check in the task worktree and record it for the
     /// exact branch commit. Only a clean worktree produces a landable result.
     pub fn check(&self, id: i64, cancel: &AtomicBool) -> io::Result<Value> {
+        self.check_task(id, None, cancel)
+    }
+
+    /// The owner may rerun the configured check without returning reviewed work to a worker.
+    pub(super) fn check_review(
+        &self,
+        id: i64,
+        expected_commit: &str,
+        cancel: &AtomicBool,
+    ) -> io::Result<Value> {
+        if self.agent != OWNER {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Only the owner can recheck a reviewed task",
+            ));
+        }
+        let observed = self.check_generation(id)?;
+        self.check_task(id, Some((expected_commit, observed)), cancel)
+    }
+
+    fn check_generation(&self, id: i64) -> io::Result<i64> {
+        self.connection
+            .query_row(
+                "SELECT COALESCE(MAX(id),0) FROM events
+                 WHERE task=?1 AND kind IN ('check','owner-recheck-start')",
+                [id],
+                |row| row.get(0),
+            )
+            .map_err(db)
+    }
+
+    fn begin_owner_recheck(
+        &self,
+        task: &Task,
+        worktree: &Path,
+        expected_commit: &str,
+        observed: i64,
+    ) -> io::Result<i64> {
+        if task.status != Status::Review {
+            return Err(error("Only a task waiting for review can be rechecked"));
+        }
+        let branch = git::ok(worktree, &["symbolic-ref", "--short", "HEAD"])?;
+        if Some(branch.as_str()) != task.branch.as_deref() {
+            return Err(error("The review commit has moved; use 'hub diff' again"));
+        }
+        if git::dirty(worktree)? {
+            return Err(error("The task worktree has uncommitted changes"));
+        }
+        if !git::run(
+            worktree,
+            &[
+                "merge-base",
+                "--is-ancestor",
+                &format!("refs/heads/{}", self.base),
+                expected_commit,
+            ],
+        )?
+        .success
+        {
+            return Err(error("The base advanced; integrate it before rechecking"));
+        }
+        let transaction =
+            Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)
+                .map_err(db)?;
+        self.refuse_while_landing(task.id)?;
+        let current = self.task(task.id)?;
+        if current.status != Status::Review || current.owner != task.owner {
+            return Err(error("The task changed before its recheck"));
+        }
+        if self.check_generation(task.id)? != observed {
+            return Err(error(
+                "Another check changed this task; review its latest result",
+            ));
+        }
+        if git::head(worktree)? != expected_commit {
+            return Err(error("The review commit has moved; use 'hub diff' again"));
+        }
+        // Invalidate a former pass even if the configured checker cannot start.
+        self.connection
+            .execute("UPDATE tasks SET check_result=NULL WHERE id=?1", [task.id])
+            .map_err(db)?;
+        self.log(Some(task.id), "owner-recheck-start", expected_commit)?;
+        let generation = self.connection.last_insert_rowid();
+        transaction.commit().map_err(db)?;
+        Ok(generation)
+    }
+
+    fn check_task(
+        &self,
+        id: i64,
+        review: Option<(&str, i64)>,
+        cancel: &AtomicBool,
+    ) -> io::Result<Value> {
         self.touch()?;
         let task = self.owned_task(id)?;
         let check = self
@@ -1154,20 +1247,30 @@ impl Hub {
             .ok_or_else(|| error("The owner did not configure a check for this hub"))?;
         let worktree = task
             .worktree
+            .as_deref()
             .filter(|path| path.join(".git").exists())
             .ok_or_else(|| error(format!("Task {id} has no worktree")))?;
-        let head = git::head(&worktree)?;
-        let clean_before = !git::dirty(&worktree)?;
-        let source_before = executor::candidate_source_hash(&worktree, &[])?;
-        let result = executor::verify(&worktree, &[], check, cancel)?;
+        let head = git::head(worktree)?;
+        let generation = match review {
+            Some((expected_commit, observed)) => {
+                if head != expected_commit {
+                    return Err(error("The review commit has moved; use 'hub diff' again"));
+                }
+                self.begin_owner_recheck(&task, worktree, expected_commit, observed)?
+            }
+            None => self.check_generation(id)?,
+        };
+        let clean_before = !git::dirty(worktree)?;
+        let source_before = executor::candidate_source_hash(worktree, &[])?;
+        let result = executor::verify(worktree, &[], check, cancel)?;
         let clean = clean_before
-            && !git::dirty(&worktree)?
-            && git::head(&worktree)? == head
+            && !git::dirty(worktree)?
+            && git::head(worktree)? == head
             && result.source_sha256.as_ref() == Some(&source_before)
-            && source_before == executor::candidate_source_hash(&worktree, &[])?;
+            && source_before == executor::candidate_source_hash(worktree, &[])?;
         let output = format!("{}\n{}", result.stdout, result.stderr);
         let record = CheckRecord {
-            passed: result.passed(),
+            passed: result.passed() && (review.is_none() || clean),
             head,
             clean,
             source_sha256: result.source_sha256,
@@ -1177,6 +1280,12 @@ impl Hub {
             output: output[..output.floor_char_boundary(4000)].to_owned(),
         };
         let value = serde_json::to_value(&record).map_err(error)?;
+        let transaction =
+            Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)
+                .map_err(db)?;
+        if self.check_generation(id)? != generation {
+            return Err(error("A newer check superseded this result"));
+        }
         let updated = self.connection
             .execute(
                 "UPDATE tasks SET check_result=?2, updated_at=?3 WHERE id=?1 AND status=?4 AND owner IS ?5",
@@ -1191,6 +1300,7 @@ impl Hub {
             "check",
             if record.passed { "passed" } else { "failed" },
         )?;
+        transaction.commit().map_err(db)?;
         Ok(value)
     }
 
@@ -1321,7 +1431,9 @@ impl Hub {
         let transaction =
             Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)
                 .map_err(db)?;
-        if self.task(id)?.status != Status::Review
+        let current = self.task(id)?;
+        if current.status != Status::Review
+            || (self.check.is_some() && current.check != task.check)
             || git::ok(&self.repo, &["rev-parse", &format!("refs/heads/{branch}")])? != head
         {
             return Err(error(
