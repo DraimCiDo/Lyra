@@ -49,6 +49,23 @@ def host_check(config, work, profile):
     raise ValueError("Unsupported corpus profile")
 
 
+def variant_evidence(run, expected, mode):
+    """Distinguish a completed negative control from an unverified execution."""
+    actual = run["exit_code"]
+    if mode == "docker":
+        body = run.get("body")
+        if not isinstance(body, dict):
+            return "blocked", None
+        actual = body.get("exit_code")
+        if (body.get("cleanup_confirmed") is not True or body.get("timed_out") is not False
+                or body.get("cancelled") is not False or type(actual) is not int
+                or run["exit_code"] != (0 if actual == 0 else 1)):
+            return "blocked", actual
+    if run["timed_out"] or type(actual) is not int or actual < 0:
+        return "blocked", actual
+    return ("validated" if actual == expected else "mismatch"), actual
+
+
 def validate(case, root, binary, mode):
     original = evaluate.inside(root, case["source"])
     reference = evaluate.inside(root, case["reference"])
@@ -69,19 +86,18 @@ def validate(case, root, binary, mode):
             config = evaluate.inside(root, case["check_config"])
             if mode == "trusted-host":
                 run = host_check(json.loads(config.read_text(encoding="utf-8")), work, case["profile"])
-                actual = run["exit_code"]
-                valid = not run["timed_out"] and actual == (0 if kind == "reference" else case.get("baseline_exit_code", 1))
             else:
                 run = evaluate.invoke([str(binary), "verify", "--repo", str(work), "--config", str(config)], 120)
-                body = run["body"] or {}
-                actual = body.get("exit_code")
-                valid = (body.get("cleanup_confirmed") is True and not body.get("timed_out") and
-                         not body.get("cancelled") and actual == (0 if kind == "reference" else case.get("baseline_exit_code", 1)))
-            outcomes.append({"variant": kind, "reverted_file": name, "passed": valid,
+            status, actual = variant_evidence(run, 0 if kind == "reference" else case.get("baseline_exit_code", 1), mode)
+            valid = status == "validated"
+            report = run.get("body") if isinstance(run.get("body"), dict) else {}
+            outcomes.append({"variant": kind, "reverted_file": name, "passed": valid, "status": status,
                              "observed_exit_code": actual, "diagnostic": run["diagnostic"] if not valid else "",
-                             "check_stdout": (run.get("body") or {}).get("stdout", "") if not valid else "",
-                             "check_stderr": (run.get("body") or {}).get("stderr", "") if not valid else ""})
-    return {"id": case["id"], "profile": case["profile"], "acceptance_level": case.get("acceptance_level", "unit"),
+                             "check_stdout": report.get("stdout", "") if not valid else "",
+                             "check_stderr": report.get("stderr", "") if not valid else ""})
+    status = ("blocked" if any(item["status"] == "blocked" for item in outcomes) else
+              "mismatch" if any(item["status"] == "mismatch" for item in outcomes) else "validated")
+    return {"status": status, "id": case["id"], "profile": case["profile"], "acceptance_level": case.get("acceptance_level", "unit"),
             "passed": all(run["passed"] for run in outcomes), "variants": outcomes,
             "note": "Fixture validation only; no model or external SDK acceptance"}
 
@@ -104,9 +120,9 @@ def main():
         try:
             result = validate(case, args.suite.parent.resolve(), args.binary.resolve() if args.binary else None, args.mode)
         except (OSError, RuntimeError, ValueError) as error:
-            result = {"id": case["id"], "passed": False, "blocked": str(error)}
+            result = {"id": case["id"], "passed": False, "status": "blocked", "blocked": str(error)}
         results.append(result)
-        print(f"{case['id']}: {'validated' if result['passed'] else 'FAILED/BLOCKED'}", flush=True)
+        print(f"{case['id']}: {result['status']}", flush=True)
         if not result["passed"]:
             print(json.dumps(result, ensure_ascii=False), flush=True)
     if not results:
