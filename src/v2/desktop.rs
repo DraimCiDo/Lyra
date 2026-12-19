@@ -1,7 +1,6 @@
 pub(super) mod appearance;
 mod transcript;
 
-use super::migration::ImportBundle;
 use super::workflow::Workflow;
 use super::{TaskReport, TaskRequest, TaskState, TaskStore, Verification, cli::LocalModel};
 use crate::{
@@ -159,8 +158,6 @@ struct Desktop {
     work_activity: Option<transcript::Activity>,
     web_search: super::web_search::Mode,
     web_sources: BTreeMap<usize, Vec<super::web_search::Source>>,
-    import_preview: Option<ImportBundle>,
-    imported: Option<ImportBundle>,
     task_draft: String,
     chat_draft: String,
     hub_draft: String,
@@ -252,8 +249,6 @@ impl Desktop {
             work_activity: None,
             web_search: super::web_search::Mode::default(),
             web_sources: BTreeMap::new(),
-            import_preview: None,
-            imported: None,
             task_draft: String::new(),
             chat_draft: String::new(),
             hub_draft: String::new(),
@@ -624,96 +619,6 @@ impl Desktop {
         }
     }
 
-    fn import_controls(&mut self, ui: &mut egui::Ui) {
-        if ui.button("Import v1 data").clicked()
-            && let Some(source) = rfd::FileDialog::new().pick_folder()
-        {
-            match ImportBundle::preview(&source) {
-                Ok(preview) => self.import_preview = Some(preview),
-                Err(error) => self.show_error(error),
-            }
-        }
-        if self.imported.is_none()
-            && ui.button("Open imported data").clicked()
-            && let Some(path) = rfd::FileDialog::new()
-                .add_filter("Lyra import", &["json"])
-                .pick_file()
-        {
-            match ImportBundle::load(&path) {
-                Ok(import) => self.imported = Some(import),
-                Err(error) => self.show_error(error),
-            }
-        }
-        if let Some(preview) = &self.import_preview {
-            let settings = if preview.preferences.is_some() {
-                "Model and project settings available"
-            } else {
-                "No settings available"
-            };
-            ui.label(format!(
-                "{settings} · {} conversations",
-                preview.conversations.len()
-            ));
-            for observation in &preview.observations {
-                ui.label(observation);
-            }
-            if ui.button("Save v2 import").clicked() {
-                let mut dialog = rfd::FileDialog::new()
-                    .set_file_name("lyra-v1-import.json")
-                    .add_filter("Lyra import", &["json"]);
-                if let Ok(folder) = data_folder() {
-                    if let Err(error) = std::fs::create_dir_all(&folder) {
-                        self.show_error(error);
-                        return;
-                    }
-                    dialog = dialog.set_directory(folder);
-                }
-                if let Some(path) = dialog.save_file() {
-                    match preview.install(&path) {
-                        Ok(()) => self.imported = self.import_preview.take(),
-                        Err(error) => self.show_error(error),
-                    }
-                }
-            }
-            if ui.button("Dismiss preview").clicked() {
-                self.import_preview = None;
-            }
-        }
-        if let Some(imported) = &self.imported {
-            if let Some(settings) = &imported.preferences
-                && ui.button("Use imported model and project").clicked()
-            {
-                // Only fill what the import has; never clear a choice already made.
-                if settings.model.is_some() {
-                    self.model.clone_from(&settings.model);
-                }
-                if settings.project.is_some() {
-                    self.repo.clone_from(&settings.project);
-                }
-            }
-            if self.screen == Screen::Chat && !imported.conversations.is_empty() {
-                ui.menu_button("Imported conversations", |ui| {
-                    for (index, messages) in imported.conversations.iter().enumerate() {
-                        let title = messages
-                            .iter()
-                            .find(|message| message.role == Role::User)
-                            .and_then(|message| message.content.lines().next())
-                            .map(|line| line.chars().take(48).collect::<String>())
-                            .unwrap_or_else(|| format!("Conversation {}", index + 1));
-                        if ui.button(title).clicked() {
-                            self.messages.clone_from(messages);
-                            self.web_sources.clear();
-                            self.chat_activity.clear();
-                            self.activity = None;
-                            self.chat_preview.clear();
-                            ui.close();
-                        }
-                    }
-                });
-            }
-        }
-    }
-
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             appearance::logo(ui, 32.0);
@@ -775,9 +680,6 @@ impl Desktop {
                 {
                     self.show_error(error);
                 }
-                ui.separator();
-                ui.strong("Import from Lyra v1");
-                ui.add_enabled_ui(self.worker.is_none(), |ui| self.import_controls(ui));
                 if self.status_error {
                     ui.label(RichText::new(&self.status).color(ERROR));
                 }
@@ -1624,10 +1526,10 @@ mod tests {
         }
     }
 
-    fn render_controls(
-        desktop: &mut Desktop,
+    fn render_frame(
         context: &egui::Context,
         events: Vec<egui::Event>,
+        add_contents: impl FnMut(&mut egui::Ui),
     ) -> Vec<(String, egui::Pos2)> {
         fn collect(shape: egui::Shape, output: &mut Vec<(String, egui::Pos2)>) {
             match shape {
@@ -1652,7 +1554,7 @@ mod tests {
                 events,
                 ..Default::default()
             },
-            |ui| desktop.controls(ui),
+            add_contents,
         );
         output.textures_delta.clear(); // No renderer is running in this fixture.
         let mut text = Vec::new();
@@ -1660,6 +1562,48 @@ mod tests {
             collect(clipped.shape, &mut text);
         }
         text
+    }
+
+    fn render_controls(
+        desktop: &mut Desktop,
+        context: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> Vec<(String, egui::Pos2)> {
+        render_frame(context, events, |ui| desktop.controls(ui))
+    }
+
+    #[test]
+    fn settings_expose_appearance_without_legacy_import() {
+        let mut desktop = Desktop::new(None, Appearance::default(), None);
+        desktop.settings_open = true;
+        let context = egui::Context::default();
+        for screen in [Screen::Work, Screen::Chat] {
+            desktop.screen = screen;
+            // Allocate the window during its first frame, then read the rendered labels.
+            render_frame(&context, Vec::new(), |ui| desktop.settings(ui.ctx()));
+            let painted = render_frame(&context, Vec::new(), |ui| desktop.settings(ui.ctx()));
+            for option in [
+                "Appearance",
+                "Reduce motion",
+                "Transparent window background",
+            ] {
+                assert!(
+                    painted.iter().any(|(label, _)| label == option),
+                    "Missing {option}"
+                );
+            }
+            for removed in [
+                "Import from Lyra v1",
+                "Import v1 data",
+                "Open imported data",
+                "Imported conversations",
+            ] {
+                assert!(
+                    !painted.iter().any(|(label, _)| label == removed),
+                    "Unexpected {removed}"
+                );
+            }
+        }
     }
 
     fn click_control(desktop: &mut Desktop, context: &egui::Context, label: &str) {
